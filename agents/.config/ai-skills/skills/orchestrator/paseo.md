@@ -27,7 +27,7 @@ any one session:
 
 | File | Holds |
 | --- | --- |
-| `board.md` | `owner: <agent id>` and the goal in one line. |
+| `board.md` | `owner: <agent id>`, the goal in one line, `letter:` (the board's question letter) and `next-q:` (the next question number). |
 | `q-<slug>.md` | A **question**: a decision only the user can make. |
 | `t-<slug>.md` | A **trigger**: an outside event (an MR merging, a pipeline finishing) and the work it releases. |
 | `standing-orders.md` | Answers that apply again, one line each. |
@@ -68,7 +68,14 @@ A trigger replaces the question body with `when: <condition>`,
   for a merge request, `create_heartbeat` for anything else. A trigger with no
   `wired:` value is a stall waiting to happen.
 - **Announce each new question** to the user in your reply, in the ❓/➡️
-  format. Triggers stay silent until they fire.
+  format, labelled with the board's letter and a number: `R1`, `R2`. Take the
+  letter from the goal (R for "RTF SCRs"), or the next letter no other board
+  under `~/.local/share/orchestrator-board/` uses. Numbers count up for the
+  board's life and never restart for a new topic (`next-q:` in `board.md`
+  survives compaction); a question asked again keeps its label. End every
+  reply that has open questions with one line, `Open: R1, R2`. Accept any
+  answer that names the question: `R2 yes`, `2 yes`, or "agree with all".
+  Triggers stay silent until they fire.
 - **Record answers.** When the user answers (in your chat, or relayed by
   another orchestrator), write it under `## Answer`, set `status: answered`,
   and resume the parked work. If the answer will apply again, add it to

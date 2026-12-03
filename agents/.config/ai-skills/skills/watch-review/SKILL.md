@@ -1,10 +1,27 @@
 ---
 name: watch-review
-description: Watch a GitLab merge request or GitHub pull request for feedback that is relevant to you, in the background, without spending model tokens on polling.
+description: Watch a GitLab merge request or GitHub pull request in the background, both its CI results and the feedback relevant to you, without spending model tokens on polling.
 disable-model-invocation: true
 ---
 
 # Watch Review
+
+One request watches everything on a review: its CI results and the human
+feedback on it. How depends on the harness:
+
+- **In a Paseo agent** (the `subscribe_change_request` tool is available), call
+  `subscribe_change_request` with the review URL. One subscription reports check
+  failures and passes, comments, reviews, approvals, and closure, and the
+  daemon keeps it alive across monitor expiries. Nothing else needs arming;
+  stop it with `unsubscribe_change_request`.
+- **Anywhere else**, run two watchers for the same review: the feedback poller
+  below, and the [watch-ci](../watch-ci/SKILL.md) script on the review's head
+  SHA. When the feedback poller (or a push of your own) reports that the head
+  moved, re-arm the CI watch on the new SHA.
+
+`/watch-ci` on its own still suits a branch with no review.
+
+## Feedback poller
 
 `watch_review.py` polls a review and prints one compact batch per poll of new
 human feedback relevant to the authenticated user. Each item includes its local
@@ -24,7 +41,7 @@ review's principal reviewer rather than a commenter: they own threads they never
 posted in, and a push obliges them to re-check what they already signed off, so
 the default filter hides the work instead of surfacing it.
 
-## Run it in the background
+### Run it in the background
 
 Take the review URL from the argument, or infer it from the current branch's MR
 or PR. `--interval` is seconds, default 120.
@@ -50,7 +67,7 @@ that duplicate is the price of losing nothing.
 Authentication comes from `glab` and `gh`, so neither a token nor a host needs
 passing. Self-hosted GitLab and GitHub Enterprise work from the URL's hostname.
 
-### Pi JSON Lines contract
+#### Pi JSON Lines contract
 
 `--output-format jsonl` emits exactly one compact JSON object per physical
 stdout line. A feedback object has `type: "feedback"`, `count`, and an `events`
@@ -62,9 +79,14 @@ A terminal object has `type: "terminal"`, `state` (`merged` or `closed`),
 `message`, and the review `url`. The process exits immediately after writing it.
 The default `text` format remains the readable direct-CLI interface.
 
-## Assess each feedback batch
+## Assess each batch
 
-When a batch arrives, preserve each item's timestamp, author, original text, and
+A CI result, from the subscription or from `watch.sh`, is classified and acted on
+with watch-ci's status table: green, cancelled, failed, or infrastructure. On a
+failure follow its "On failure" steps. Report it alongside any feedback in the
+same batch.
+
+When a feedback batch arrives, preserve each item's timestamp, author, original text, and
 link, then assess the work it creates. Present the batch in this order:
 
 1. State the most consequential classification and whether immediate action is
@@ -80,8 +102,8 @@ review. `question` asks for information. `informational` supplies context
 without requesting work. `new commit` reports a moved head and requires the
 principal reviewer to re-check affected conclusions.
 
-Do not draft or post a reply unless the user asks. The watcher only reads; it
-never replies, resolves, approves, or merges.
+Do not draft or post a reply unless the user asks. The watchers only read; they
+never reply, resolve, approve, or merge.
 
 A terminal event is one of:
 
@@ -95,7 +117,9 @@ Review closed without merge
 <review-url>
 ```
 
-Surface a terminal event as printed; it needs no feedback assessment. The
+Surface a terminal event as printed; it needs no feedback assessment. A Paseo
+subscription reports merge or closure the same way and then needs no further
+updates, so unsubscribe. The
 process exits after either event, which completes the harness monitor and
 removes it from the active monitor count. For an open review, stop it manually
 with pi's `monitor disarm <id>`, Claude Code's Monitor controls, or by killing

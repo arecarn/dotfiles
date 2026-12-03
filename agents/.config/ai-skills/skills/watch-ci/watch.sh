@@ -87,20 +87,23 @@ watch_github() {
 
 watch_gitlab() {
     local id pipeline_status
+    # glab api has no --jq flag (unlike gh), so its output goes through jq.
+    # A failed call leaves jq empty, so the loops retry rather than exit.
     # `// empty` for the same reason as the GitHub loop. One SHA can carry
     # several pipelines (push, merge request, scheduled); this takes the newest.
-    until id=$(glab api "projects/:id/pipelines?sha=$sha" --jq '.[0].id // empty') \
+    until id=$(glab api "projects/:id/pipelines?sha=$sha" | jq -r '.[0].id // empty') \
         && [ -n "$id" ]; do
         sleep 5
     done
     # Anything not yet terminal keeps the loop going, including `canceling`,
     # which is cancellation in progress and not yet `canceled`.
-    until pipeline_status=$(glab api "projects/:id/pipelines/$id" --jq '.status') \
+    until pipeline_status=$(glab api "projects/:id/pipelines/$id" | jq -r '.status // empty') \
+        && [ -n "$pipeline_status" ] \
         && ! printf '%s' "$pipeline_status" | grep -qE \
             '^(created|waiting_for_resource|preparing|waiting_for_callback|pending|running|scheduled|canceling)$'; do
         sleep 30
     done
-    glab api "projects/:id/pipelines/$id" --jq '"\(.status) \(.web_url) sha=\(.sha) source=\(.source)"'
+    glab api "projects/:id/pipelines/$id" | jq -r '"\(.status) \(.web_url) sha=\(.sha) source=\(.source)"'
 }
 
 case $provider in

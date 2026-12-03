@@ -155,11 +155,12 @@ def test_a_failed_run_is_reported_with_exit_zero(tmp_path):
     assert done.stdout.startswith("failure")
 
 
+# glab api has no --jq flag, so watch.sh filters raw JSON through jq; the stub
+# returns the JSON the real endpoints would.
 GL_STUB = """\
 case "$*" in
-  *"pipelines?sha="*) echo 77 ;;
-  *"web_url"*) echo "success https://gl/77 sha=abc source=push" ;;
-  *".status"*) echo success ;;
+  *"pipelines?sha="*) echo '[{"id": 77}]' ;;
+  *"pipelines/77"*) echo '{"status": "success", "web_url": "https://gl/77", "sha": "abc", "source": "push"}' ;;
 esac
 """
 

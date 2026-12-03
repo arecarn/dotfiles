@@ -69,7 +69,7 @@ A trigger replaces the question body with `when: <condition>`,
   `wired:` value is a stall waiting to happen.
 - **Announce each new question** to the user in your reply, in the ❓/➡️
   format, labelled with the board's letter and a number: `R1`, `R2`. Take the
-  letter from the goal (R for "RTF SCRs"), or the next letter no other board
+  letter from the goal (R for "release notes"), or the next letter no other board
   under `~/.local/share/orchestrator-board/` uses. Numbers count up for the
   board's life and never restart for a new topic (`next-q:` in `board.md`
   survives compaction); a question asked again keeps its label. End every
@@ -107,14 +107,20 @@ Board files are referenced by name, not copied.
 ## After compaction, and on start
 
 Your context is summarized when it grows long, and a summary drops detail. On
-start, and every time you find your context compacted or summarized:
+start, every time you find your context compacted or summarized, and after
+you were archived and restored:
 
 1. Re-read `board.md`, `handoff.md`, `standing-orders.md`, and every open item.
 2. Reconcile against Paseo: each worker in `handoff.md` against its live status,
    each trigger against its subscription or heartbeat.
+   Check each live worker's `paseo.parent-agent-id` label names you, and set it
+   with `update_agent` where it does not; archiving the orchestrator clears it.
+   Re-create any subscription or heartbeat you cannot confirm is still live.
 3. Sweep stale boards: delete any board whose owner is archived (`paseo ls -a
-   --json`) and that has no open items. Report any archived owner that still
-   has open items to the user rather than deleting it.
+   --json`) and that has no open items and no live workers. Report any other
+   archived owner to the user rather than deleting its board: an orchestrator
+   archived by mistake can be restored with its id intact, and its
+   `handoff.md` is the only record of its approvals.
 
 ## Handing off to a new session
 

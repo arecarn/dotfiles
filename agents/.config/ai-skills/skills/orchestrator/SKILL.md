@@ -1,9 +1,9 @@
 ---
-name: goal-orchestrator
-description: Use when running a user-started /goal that spans many steps and sub-agents over a long session — a multi-stream campaign (authoring, review, verification, integration) too large for one agent to hold in context. Not for a single small task one agent can just do.
+name: orchestrator
+description: Use when running a user-started /goal that spans many steps and sub-agents over a long session — a multi-stream campaign (authoring, review, verification, integration) too large for one agent to hold in context — or when acting as a Paseo orchestrator with workers and a board of open questions. Not for a single small task one agent can just do.
 ---
 
-# Goal Orchestrator
+# Orchestrator
 
 Running a long campaign (tens to hundreds of sub-agent dispatches) as an
 orchestrator whose own context stays small and whose judgement stays
@@ -13,6 +13,12 @@ independent of the agents doing the work.
 helper for one step is normal delegation, not this skill — reach for it when
 the work has multiple streams, a review loop, or will outlast one context
 window.
+
+## Running in Paseo
+
+When you run inside Paseo with its agent tools, read [`paseo.md`](paseo.md)
+before dispatching: it adds workers, the board of open questions and triggers,
+the living handoff, and what to do after compaction.
 
 ## Settle scope before orchestrating
 

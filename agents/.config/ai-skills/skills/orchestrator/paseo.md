@@ -67,6 +67,15 @@ A trigger replaces the question body with `when: <condition>`,
 - **Wire every trigger** at the moment you post it: `subscribe_change_request`
   for a merge request, `create_heartbeat` for anything else. A trigger with no
   `wired:` value is a stall waiting to happen.
+- **Watch every MR the campaign opens.** Whoever opens a merge request
+  subscribes to it at once with `subscribe_change_request` (the
+  `watch-review` skill's Paseo path); put that instruction in every worker's
+  dispatch prompt. A worker watches its own MR while it owns the work: CI,
+  review threads, pushes. The orchestrator also watches any MR whose merge,
+  approval or closure releases a trigger, and takes over the watch when a
+  worker finishes or parks while the MR is still open. Keep the list of
+  watched MRs in `handoff.md`, and re-subscribe to each after a restore (see
+  After compaction).
 - **Announce each new question** to the user in your reply, in the ❓/➡️
   format, labelled with the board's letter and a number: `R1`, `R2`. Take the
   letter from the goal (R for "release notes"), or the next letter no other board

@@ -13,17 +13,51 @@ adds workers, the board, and handoff on top.
   true`) in its own worktree, for work that deserves its own session: changes
   to a repo, anything long-running, anything the user may want to watch or
   steer. Paseo records you as its parent in the `paseo.parent-agent-id` label.
+  Pass its `title` and `labels` per Naming.
 - **Sub-agent**: your harness's in-session helper, for throwaway investigation
   and fact-finding where only the result matters. If your harness has none, use
   a short-lived worker.
 - **User**: talks to orchestrators in chat. The user never runs board commands;
   you do all reading and writing of the board for them.
 
+### Naming
+
+Name every agent on a board so one campaign's agents sort together and filter
+as a set. Every board has a `letter:` (see Announce each new question) and a
+slug, `<repo or program>-<goal>` in kebab-case (`widget-api-mrs`).
+
+- **Orchestrator title**: `<letter> orch: <goal>`, e.g.
+  `I orch: interface-template MRs`.
+- **Worker title**: `<letter> <kind>: <MR or ticket> <short subject>`, kind one
+  of `dev`, `review`, `triage`, `release`, at most 60 characters (Paseo's
+  limit), e.g. `I dev: !42 PROJ-123 Retry backoff`. Put the ref
+  first: titles truncate.
+- **Labels**: `orchestrator.board=<slug>` and
+  `orchestrator.role=orchestrator|worker` on every agent;
+  `orchestrator.stream=<kind>-<ref>` on workers (`dev-mr-159`). Keep Paseo's
+  `paseo.parent-agent-id`.
+
+The letter matches the board's question labels (`I5`), so an agent and the
+questions it raised read as one campaign. Set names at `create_agent` (`title`,
+`labels`); for a session you adopt, set them with `update_agent` (`name`,
+`labels`).
+
+**Name the workspace too.** Paseo's sidebar lists workspaces by their own
+title, not the agent's, so an agent title alone is invisible there. The
+`orchestrator.*` agent labels are for filtering with `paseo ls --json` and
+never appear in the UI; the coloured labels the sidebar shows are a separate
+workspace-label feature, which the user curates and the agent tools cannot
+set. Give each worker its own workspace (`create_workspace`, then
+`create_agent` with its `workspaceId`) and title the workspace with the
+worker's title. Retitle your own workspace, and any you adopt, with
+`rename_workspace`. A worker started in a shared workspace shows only as a tab
+inside it, under that workspace's title.
+
 ## The board
 
 The board is the durable record of everything waiting on someone. It lives at
-`~/.local/share/orchestrator-board/<goal-slug>/`, keyed by goal so it outlives
-any one session:
+`~/.local/share/orchestrator-board/<slug>/` (the board slug, see Naming), keyed
+by goal so it outlives any one session:
 
 | File | Holds |
 | --- | --- |
@@ -127,6 +161,9 @@ you were archived and restored:
    each trigger against its subscription or heartbeat.
    Check each live worker's `paseo.parent-agent-id` label names you, and set it
    with `update_agent` where it does not; archiving the orchestrator clears it.
+   Name yourself and any adopted session per Naming where they are not,
+   and check each live worker's title, `orchestrator.*` labels, and workspace
+   title (`list_workspaces`) against Naming, fixing any that drifted.
    Re-create any subscription or heartbeat you cannot confirm is still live.
 3. Sweep stale boards: delete any board whose owner is archived (`paseo ls -a
    --json`) and that has no open items and no live workers. Report any other
@@ -141,11 +178,12 @@ attached. A handoff to a new session does not; the new orchestrator rebuilds
 those links. When the user asks you to hand off:
 
 1. Bring `handoff.md` fully up to date.
-2. Start the successor with `create_agent`, prompting it to use this skill and
-   read `handoff.md`.
+2. Start the successor with `create_agent`, named per Naming, prompting it to
+   use this skill and read `handoff.md`.
 3. The successor rewrites `owner:` in `board.md` to its own id, then sends each
    live worker a short "your orchestrator is now `<id>`" prompt with
-   `notifyOnFinish: true` so their reports route to it, and re-creates every
-   trigger's subscription or heartbeat.
+   `notifyOnFinish: true` so their reports route to it, relabels each worker
+   with `update_agent` (`paseo.parent-agent-id` to its own id, Naming labels
+   intact), and re-creates every trigger's subscription or heartbeat.
 4. The old orchestrator stops writing to the board once the successor confirms
    ownership.

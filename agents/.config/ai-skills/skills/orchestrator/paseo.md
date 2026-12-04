@@ -84,7 +84,10 @@ A trigger replaces the question body with `when: <condition>`,
   survives compaction); a question asked again keeps its label. End every
   reply that has open questions with one line, `Open: R1, R2`. Accept any
   answer that names the question: `R2 yes`, `2 yes`, or "agree with all".
-  Triggers stay silent until they fire.
+  When questions are open at the end of a turn, ask them with the harness's
+  question tool (e.g. `AskUserQuestion`), recommended option first, so the
+  user can answer by picking one rather than typing. Triggers stay silent
+  until they fire.
 - **Record answers.** When the user answers (in your chat, or relayed by
   another orchestrator), write it under `## Answer`, set `status: answered`,
   and resume the parked work. If the answer will apply again, add it to

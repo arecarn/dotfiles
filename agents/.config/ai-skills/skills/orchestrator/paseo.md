@@ -10,10 +10,14 @@ adds workers, the board, and handoff on top.
 - **Orchestrator**: you. An ordinary Paseo agent the user started, scoped to one
   goal. Your agent id is `PASEO_AGENT_ID`.
 - **Worker**: a Paseo agent you start with `create_agent` (`notifyOnFinish:
-  true`) in its own worktree, for work that deserves its own session: changes
-  to a repo, anything long-running, anything the user may want to watch or
-  steer. Paseo records you as its parent in the `paseo.parent-agent-id` label.
-  Pass its `title` and `labels` per Naming.
+  true`) for work that deserves its own session: changes to a repo, anything
+  long-running, anything the user may want to watch or steer. Paseo records you
+  as its parent in the `paseo.parent-agent-id` label. Pass its `title` and
+  `labels` per Naming, and your own `workspaceId` per Workers are tabs. A worker
+  that changes a repo makes its own plain git worktree (`git worktree add`)
+  under `<repo>/.claude/worktrees/<branch-slug>`, outside
+  `~/.paseo/worktrees/`, works there, and removes it with `git worktree remove`
+  when its branch merges.
 - **Sub-agent**: your harness's in-session helper, for throwaway investigation
   and fact-finding where only the result matters. If your harness has none, use
   a short-lived worker.
@@ -22,36 +26,36 @@ adds workers, the board, and handoff on top.
 
 ### Naming
 
-Name every agent on a board so one campaign's agents sort together and filter
-as a set. Every board has a `letter:` (see Announce each new question) and a
-slug, `<repo or program>-<goal>` in kebab-case (`widget-api-mrs`).
+Name every agent on a board so one campaign's agents filter as a set by their
+`orchestrator.board` label. Every board has a `letter:` (see Announce each new
+question) and a slug, `<repo or program>-<goal>` in kebab-case
+(`widget-api-mrs`).
 
-- **Orchestrator title**: `<letter> orch: <goal>`, e.g.
-  `I orch: interface-template MRs`.
-- **Worker title**: `<letter> <kind>: <MR or ticket> <short subject>`, kind one
-  of `dev`, `review`, `triage`, `release`, at most 60 characters (Paseo's
-  limit), e.g. `I dev: !42 PROJ-123 Retry backoff`. Put the ref
-  first: titles truncate.
+- **Orchestrator title**: `Orchestrator: <goal>`, e.g.
+  `Orchestrator: widget API MRs`. Give your workspace the same title.
+- **Worker title**: `<kind>: <MR or ticket> <short subject>`, kind one of
+  `dev`, `review`, `triage`, `release`, at most 60 characters (Paseo's limit),
+  e.g. `dev: !42 PROJ-123 Retry backoff`. Put the ref first: titles
+  truncate.
 - **Labels**: `orchestrator.board=<slug>` and
   `orchestrator.role=orchestrator|worker` on every agent;
   `orchestrator.stream=<kind>-<ref>` on workers (`dev-mr-159`). Keep Paseo's
   `paseo.parent-agent-id`.
 
-The letter matches the board's question labels (`I5`), so an agent and the
-questions it raised read as one campaign. Set names at `create_agent` (`title`,
-`labels`); for a session you adopt, set them with `update_agent` (`name`,
-`labels`).
+The letter lives only in the board's question labels (`I5`, `I24`), never in
+an agent or workspace title; the `orchestrator.board` label ties agents to
+their board. Set names at `create_agent` (`title`, `labels`); for a session
+you adopt, set them with `update_agent` (`name`, `labels`).
 
-**Name the workspace too.** Paseo's sidebar lists workspaces by their own
-title, not the agent's, so an agent title alone is invisible there. The
-`orchestrator.*` agent labels are for filtering with `paseo ls --json` and
-never appear in the UI; the coloured labels the sidebar shows are a separate
-workspace-label feature, which the user curates and the agent tools cannot
-set. Give each worker its own workspace (`create_workspace`, then
-`create_agent` with its `workspaceId`) and title the workspace with the
-worker's title. Retitle your own workspace, and any you adopt, with
-`rename_workspace`. A worker started in a shared workspace shows only as a tab
-inside it, under that workspace's title.
+**Workers are tabs.** Paseo's sidebar lists workspaces by their own title, and
+every workspace is a top-level entry, so a workspace per worker is sidebar
+noise. Start every worker with `create_agent` passing your own `workspaceId`,
+so it shows only as a tab inside your sidebar entry; workers never get a
+workspace of their own (`create_workspace`). Retitle your own workspace, and
+any you adopt, with `rename_workspace`. The `orchestrator.*` agent labels are
+for filtering with `paseo ls --json` and never appear in the UI; the coloured
+labels the sidebar shows are a separate workspace-label feature, which the
+user curates and the agent tools cannot set.
 
 ## The board
 
@@ -162,8 +166,12 @@ you were archived and restored:
    Check each live worker's `paseo.parent-agent-id` label names you, and set it
    with `update_agent` where it does not; archiving the orchestrator clears it.
    Name yourself and any adopted session per Naming where they are not,
-   and check each live worker's title, `orchestrator.*` labels, and workspace
-   title (`list_workspaces`) against Naming, fixing any that drifted.
+   and check each live worker's title and `orchestrator.*` labels against
+   Naming, fixing any that drifted, and retitle any agent or orchestrator
+   workspace that still carries a letter prefix (`I orch: …`, `I dev: …`).
+   Check with `list_workspaces` that no worker has a workspace of its own,
+   and migrate any that does (see Migrating a worker out of its own
+   workspace).
    Re-create any subscription or heartbeat you cannot confirm is still live.
 3. Sweep stale boards: delete any board whose owner is archived (`paseo ls -a
    --json`) and that has no open items and no live workers. Report any other
@@ -187,3 +195,25 @@ those links. When the user asks you to hand off:
    intact), and re-creates every trigger's subscription or heartbeat.
 4. The old orchestrator stops writing to the board once the successor confirms
    ownership.
+
+## Migrating a worker out of its own workspace
+
+A worker started under the old rule has a workspace of its own. Move it into
+yours:
+
+1. Save everything not in git: the old worker, or you, saves uncommitted
+   changes as a patch on the board (never commit to a branch the worker does
+   not own, such as one it is only reviewing) and copies untracked status or
+   draft files (`.orchestrator-status.md`, `.orchestrator-drafts/`) to the
+   board. Record the branch and head SHA in `handoff.md`.
+2. Archive the old worker agent.
+3. `archive_workspace` on its workspace. This deletes the workspace directory;
+   branch refs survive in the main repo. Check afterwards that the branch
+   still exists at the recorded head SHA.
+4. Start the successor as a tab in your workspace, with the same labels and
+   a title per Naming, prompting it to recreate a plain git worktree on that
+   branch (see Roles), restore the saved files, and read `handoff.md`.
+5. Re-point every subscription the old worker owned to the successor.
+
+Archive only a workspace that belongs to a worker and whose directory holds
+no unsaved work; a workspace the user created, or an orchestrator's, stays.

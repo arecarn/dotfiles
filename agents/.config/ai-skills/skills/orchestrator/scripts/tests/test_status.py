@@ -443,3 +443,51 @@ def test_board_resolves_from_paseo_agent_id(board_dir, monkeypatch):
     args = status.argparse.Namespace(all=False, board=None)
     boards, _ = status.resolve_boards(args, board_dir.parent)
     assert [b.slug for b in boards] == ["demo-board"]
+
+
+def _with_done(board_dir: Path, *entries: str) -> None:
+    text = (board_dir / "board.md").read_text(encoding="utf-8")
+    items = "".join(f"  - {e}\n" for e in entries)
+    (board_dir / "board.md").write_text(text + "done:\n" + items, encoding="utf-8")
+
+
+def test_done_entries_parse_with_notes_dropped(board_dir):
+    _with_done(board_dir, "dev-mr-314  # merged 12-04", "!77", f"{VER}/20/diffs")
+    board = status.load_board(board_dir)
+    assert board.done == ["dev-mr-314", "!77", f"{VER}/20/diffs"]
+    done = status.Done.from_entries(board.done)
+    assert done.streams == {"dev-mr-314"}
+    assert done.refs == {"!77", "!20"}
+
+
+def test_a_board_without_done_has_an_empty_list(board_dir):
+    assert not status.load_board(board_dir).done
+
+
+def test_done_silences_an_orphaned_stream_by_label_or_ref(board_dir):
+    agents = [
+        _agent("aaaa0001", "R dev: knowledge update", stream="dev-knowledge", archived=True),
+        _agent("aaaa0002", "R dev: !314 retry fix", stream="dev-mr-314", archived=True),
+        _agent("aaaa0003", "R release: !77 manifests", stream="release-ids", archived=True),
+        _agent("aaaa0004", "R dev: !99 still open", stream="dev-mr-99", archived=True),
+    ]
+    _with_done(board_dir, "dev-knowledge", "!314", "!77")
+    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
+    assert _warnings_about_streams(result) == [
+        "stream dev-mr-99 has no live owner: worker aaaa0004 'R dev: !99 still open' is archived"
+    ]
+
+
+def test_done_silences_the_called_draft_check_for_that_mr(board_dir):
+    mrs = {f"{WIDGETS}/10": _mr(draft=False), f"{VER}/20": _mr(draft=True)}
+    _with_done(board_dir, f"{WIDGETS}/10")
+    result = status.build_status(status.load_board(board_dir), _world(mrs))
+    assert not [w for w in result["warnings"] if "called Draft" in w]
+
+
+def test_done_does_not_silence_an_open_trigger_on_a_merged_mr(board_dir):
+    """Closing the trigger is still work, so that warning stays."""
+    _with_done(board_dir, "!20")
+    mrs = {f"{VER}/20": _mr(state="merged")}
+    result = status.build_status(status.load_board(board_dir), _world(mrs))
+    assert "trigger t-20-merge is open but ver!20 is merged" in result["warnings"]

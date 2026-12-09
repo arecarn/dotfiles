@@ -141,6 +141,58 @@ class Board:
             return None
         return value if isinstance(value, list) else [value]
 
+    @property
+    def done(self) -> list:
+        """board.md's `done:` entries: stream labels, `!iid` refs or MR URLs.
+
+        A trailing ` # note` on an entry is dropped. Absent means empty.
+        """
+        value = self.fields.get("done") or []
+        entries = value if isinstance(value, list) else [value]
+        return [e.split(" #", 1)[0].strip() for e in entries if e.split(" #", 1)[0].strip()]
+
+
+@dataclass(frozen=True)
+class Done:
+    """board.md's `done:` list, split into what each drift check compares against.
+
+    `streams` holds entries that are not MR refs; `refs` holds `!iid` for
+    every MR entry, whether written as `!512` or as a full MR URL.
+    """
+
+    streams: frozenset
+    refs: frozenset
+
+    @classmethod
+    def from_entries(cls, entries: list) -> "Done":
+        """Classify each `done:` entry as an MR ref or a stream label."""
+        streams, refs = set(), set()
+        for entry in entries:
+            url = MR_URL_RE.search(entry)
+            if url:
+                refs.add(f"!{url.group(3)}")
+            elif re.fullmatch(r"!\d+", entry):
+                refs.add(entry)
+            else:
+                streams.add(entry)
+        return cls(frozenset(streams), frozenset(refs))
+
+    def covers_worker(self, row: dict) -> bool:
+        """True when a worker's stream, or any MR ref in its title, is done.
+
+        A `dev-mr-512` stream also counts as `!512`.
+        """
+        stream = row.get("stream", "")
+        mr = re.search(r"-mr-(\d+)$", stream)
+        if stream in self.streams or (mr and f"!{mr.group(1)}" in self.refs):
+            return True
+        return bool(self.refs & set(re.findall(r"!\d+\b", row.get("title", ""))))
+
+    def covers_mr(self, url: str) -> bool:
+        """True when the MR at `url` is listed by `!iid` or by URL."""
+        match = MR_URL_RE.search(url)
+        return bool(match) and f"!{match.group(3)}" in self.refs
+
 
 def load_board(path: pathlib.Path) -> Board:
     """Read one board directory. Missing files read as empty; never writes."""
@@ -795,7 +847,8 @@ def _worker_rows(board: Board, world: World, by_iid: dict) -> "tuple[list, list]
 
     Every agent is returned, archived included; rendering decides what to hide.
     An archived worker warns only when its stream has no live owner (see
-    `_orphaned_archived`); an archived board owner always warns.
+    `_orphaned_archived`) and board.md's `done:` does not list it (see
+    `Done.covers_worker`); an archived board owner always warns.
     """
     agents = [
         a
@@ -831,7 +884,8 @@ def _worker_rows(board: Board, world: World, by_iid: dict) -> "tuple[list, list]
         )
         if rows[-1]["archived"] and rows[-1]["id"] == board.owner:
             warnings.append(f"the board owner {board.owner[:8]} is archived")
-    for row in _orphaned_archived(rows):
+    done = Done.from_entries(board.done)
+    for row in (r for r in _orphaned_archived(rows) if not done.covers_worker(r)):
         label = f"stream {row['stream']}" if row["stream"] else "a stream"
         warnings.append(
             f"{label} has no live owner: worker {row['id'][:8]} '{row['title']}' is archived"
@@ -844,7 +898,9 @@ def build_status(board: Board, world: World) -> dict:
     """Assemble one board's five sections as plain data (what --json prints).
 
     Warnings are ordered: unlabelled questions, a missing `mrs:` list,
-    triggers on ended MRs, archived workers, then Draft mismatches.
+    triggers on ended MRs, archived workers, then Draft mismatches. board.md's
+    `done:` silences the last two for what it lists; an open trigger on an
+    ended MR still warns, since closing the trigger is work left to do.
     """
     mr_urls = [normalise_mr_url(u) or u for u in board.mrs or []]
     by_iid = _iid_index(mr_urls)
@@ -854,8 +910,11 @@ def build_status(board: Board, world: World) -> dict:
     triggers, trigger_warnings = _trigger_rows(board, world, by_iid)
     workers, worker_warnings = _worker_rows(board, world, by_iid)
     warnings += trigger_warnings + worker_warnings
+    done = Done.from_entries(board.done)
     for url, sources in _draft_claims(board, by_iid).items():
         mr = world.mrs.get(url) or {}
+        if done.covers_mr(url):
+            continue
         if "error" not in mr and mr.get("state") == "opened" and not mr.get("draft"):
             warnings.append(
                 f"{mr_ref(url)} is called Draft in {', '.join(sources)} but is not Draft"
@@ -868,6 +927,7 @@ def build_status(board: Board, world: World) -> dict:
         "questions": questions,
         "mrs": [world.mrs.get(url) or {"url": url, "error": "not fetched"} for url in mr_urls],
         "mrs_listed": board.mrs is not None,
+        "done": board.done,
         "triggers": triggers,
         "workers": workers,
         "workers_error": world.agents_error,

@@ -94,6 +94,10 @@ A trigger replaces the question body with `when: <condition>`,
 `mrs:` in `board.md` lists every open MR the campaign owns, one full URL per
 `  - ` entry. Add an MR when the campaign opens it, drop it when it merges or
 closes, and keep the list current; `orchestrator-status` reads it.
+`done:` in `board.md` lists what is finished, one `  - ` entry each: an
+`orchestrator.stream` label (`dev-mr-314`), an MR ref (`!77`) or an MR URL,
+with an optional ` # note`. `orchestrator-status` then stops flagging its
+archived workers and its stale "Draft" lines as drift.
 
 ### Rules
 

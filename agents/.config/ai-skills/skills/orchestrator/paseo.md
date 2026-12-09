@@ -65,7 +65,7 @@ by goal so it outlives any one session:
 
 | File | Holds |
 | --- | --- |
-| `board.md` | `owner: <agent id>`, the goal in one line, `letter:` (the board's question letter) and `next-q:` (the next question number). |
+| `board.md` | `owner: <agent id>`, the goal in one line, `letter:` (the board's question letter), `next-q:` (the next question number) and `mrs:` (see below). |
 | `q-<slug>.md` | A **question**: a decision only the user can make. |
 | `t-<slug>.md` | A **trigger**: an outside event (an MR merging, a pipeline finishing) and the work it releases. |
 | `standing-orders.md` | Answers that apply again, one line each. |
@@ -90,6 +90,10 @@ created: YYYY-MM-DD
 
 A trigger replaces the question body with `when: <condition>`,
 `wired: <subscription or heartbeat id>`, and `then: <what you do when it fires>`.
+
+`mrs:` in `board.md` lists every open MR the campaign owns, one full URL per
+`  - ` entry. Add an MR when the campaign opens it, drop it when it merges or
+closes, and keep the list current; `orchestrator-status` reads it.
 
 ### Rules
 
@@ -131,6 +135,13 @@ A trigger replaces the question body with `when: <condition>`,
   and resume the parked work. If the answer will apply again, add it to
   `standing-orders.md`, and suggest moving it into the user's skills or
   instructions when it looks permanent.
+
+### `/orchestrator status`
+
+Run `orchestrator-status` (`--all` for every board, `--archived` to list
+archived workers, `--json` for machine output) and paste its output verbatim.
+Then add one line naming what needs the user first. The command reads the
+board, GitLab and Paseo; it never writes.
 
 ### "What's open?"
 

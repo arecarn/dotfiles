@@ -71,6 +71,13 @@ def _strs(value: object) -> list:
     return [v.strip() for v in value if isinstance(v, str) and v.strip()]
 
 
+# The `status` values paseo.md allows for each item kind.
+ITEM_STATUSES = {
+    "questions": ("open", "answered", "dismissed"),
+    "triggers": ("open", "fired", "dismissed"),
+}
+
+
 @dataclass
 class Board:
     """One board directory's board.json, read tolerantly.
@@ -121,10 +128,16 @@ def load_board(path: pathlib.Path) -> Board:
     """Read one board directory. Never raises and never writes."""
     file = path / BOARD_FILE
     if not file.is_file():
-        if (path / "board.md").is_file():
+        legacy = path / "board.md"
+        if legacy.is_file():
+            # Keep the owner so the legacy board still resolves for
+            # $PASEO_AGENT_ID and its owner sees the migration line.
+            owner = re.search(
+                r"^owner:\s*(\S+)", legacy.read_text(encoding="utf-8"), re.M
+            )
             return Board(
                 path.name,
-                {},
+                {"owner": owner.group(1)} if owner else {},
                 "markdown board: migrate board.md to board.json (paseo.md)",
             )
         return Board(path.name, {}, "no board.json")
@@ -223,8 +236,8 @@ def fetch_mr(url: str, token: str, base: Optional[str], fetch_json: FetchJson) -
     """Fetch one MR's status. Never raises: failures come back as `error`.
 
     Makes three calls: the MR, its approvals, and every page of its
-    discussions. `base` is as for `mr_api_url`; the token goes wherever the
-    request goes, so with no $GITLAB_URL that is the MR URL's own host.
+    discussions. `base` is as for `mr_api_url`. `token` is sent as given;
+    `fetch_mrs` decides which hosts may receive it.
     """
     api = mr_api_url(url, base)
     match = MR_URL_RE.search(url)
@@ -238,7 +251,7 @@ def fetch_mr(url: str, token: str, base: Optional[str], fetch_json: FetchJson) -
         discussions = _all_discussions(api, headers, fetch_json)
     except urllib.error.HTTPError as error:
         hint = (
-            " (is GITLAB_TOKEN set?)"
+            " (no token sent: set GITLAB_TOKEN, and GITLAB_URL or GITLAB_HOST to this host)"
             if error.code in (401, 403, 404) and not token
             else ""
         )
@@ -247,38 +260,68 @@ def fetch_mr(url: str, token: str, base: Optional[str], fetch_json: FetchJson) -
         return {**result, "error": f"{type(error).__name__}: {error}"}
     if not isinstance(mr, dict) or not isinstance(approvals, dict):
         return {**result, "error": "GitLab returned an unexpected response"}
-    result.update(
-        {
-            "title": mr.get("title", ""),
-            "draft": bool(mr.get("draft") or mr.get("work_in_progress")),
-            "state": mr.get("state", ""),
-            "pipeline": (mr.get("head_pipeline") or {}).get("status") or "none",
-            "unresolved_threads": sum(1 for d in discussions if _is_unresolved(d)),
-            "approved_by": [
-                (a.get("user") or {}).get("username", "")
-                for a in _dicts(approvals.get("approved_by"))
-            ],
-            "approvals_required": approvals.get("approvals_required"),
-            "approvals_left": approvals.get("approvals_left"),
-            "conflicts": bool(mr.get("has_conflicts")),
-            "labels": list(mr.get("labels") or []),
-        }
-    )
-    return result
+    try:
+        fields = _mr_fields(mr, approvals, discussions)
+    except (AttributeError, TypeError, ValueError) as error:
+        return {**result, "error": f"GitLab returned an unexpected field: {error}"}
+    return {**result, **fields}
+
+
+def _mr_fields(mr: dict, approvals: dict, discussions: list) -> dict:
+    """The status fields of one MR. Raises on a wrong-typed field; fetch_mr catches it."""
+    return {
+        "title": str(mr.get("title") or ""),
+        "draft": bool(mr.get("draft") or mr.get("work_in_progress")),
+        "state": str(mr.get("state") or ""),
+        "pipeline": (mr.get("head_pipeline") or {}).get("status") or "none",
+        "unresolved_threads": sum(1 for d in discussions if _is_unresolved(d)),
+        "approved_by": [
+            (a.get("user") or {}).get("username", "")
+            for a in _dicts(approvals.get("approved_by"))
+        ],
+        "approvals_required": approvals.get("approvals_required"),
+        "approvals_left": approvals.get("approvals_left"),
+        "conflicts": bool(mr.get("has_conflicts")),
+        "labels": [str(label) for label in mr.get("labels") or []],
+    }
 
 
 def fetch_mrs(urls: list, fetch_json: FetchJson = urlopen_json) -> dict:
     """Fetch every MR in parallel; returns {URL: fetch_mr result}."""
     token = os.environ.get("GITLAB_TOKEN", "")
     base = os.environ.get("GITLAB_URL") or None
+    trusted = token_hosts(base, os.environ.get("GITLAB_HOST", ""))
     unique = list(dict.fromkeys(urls))
     if not unique:
         return {}
+
+    def fetch(url: str) -> dict:
+        target = urllib.parse.urlsplit(mr_api_url(url, base) or "")
+        safe = target.scheme == "https" and target.hostname in trusted
+        return fetch_mr(url, token if safe else "", base, fetch_json)
+
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=min(16, len(unique))
     ) as pool:
-        results = pool.map(lambda u: fetch_mr(u, token, base, fetch_json), unique)
-        return dict(zip(unique, results))
+        return dict(zip(unique, pool.map(fetch, unique)))
+
+
+def token_hosts(gitlab_url: Optional[str], gitlab_host: str) -> set:
+    """Hosts that may receive GITLAB_TOKEN: those of $GITLAB_URL and $GITLAB_HOST.
+
+    A board's MR URLs are written by agents, so the token never follows one
+    to a host the user did not configure, and never over plain http.
+    """
+    hosts = set()
+    for value in (gitlab_url or "", gitlab_host):
+        value = value.strip()
+        if value:
+            host = urllib.parse.urlsplit(
+                value if "://" in value else f"https://{value}"
+            )
+            if host.hostname:
+                hosts.add(host.hostname)
+    return hosts
 
 
 # --------------------------------------------------------------------------
@@ -286,12 +329,18 @@ def fetch_mrs(urls: list, fetch_json: FetchJson = urlopen_json) -> dict:
 
 
 def run_command(argv: list) -> "tuple[int, str]":
-    """Run `argv`, returning (exit code, stdout). A missing binary is code 127."""
+    """Run `argv`, returning (exit code, stdout).
+
+    A timeout is code 124 and a binary that cannot start is 127, each with
+    the reason in place of stdout.
+    """
     try:
         done = subprocess.run(
             argv, capture_output=True, text=True, timeout=15, check=False
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired:
+        return 124, "timed out after 15s"
+    except OSError as error:
         return 127, str(error)
     return done.returncode, done.stdout
 
@@ -305,6 +354,8 @@ def list_agents(runner: Runner = run_command) -> "tuple[Optional[list], str]":
     if runner is run_command and not shutil.which("paseo"):
         return None, "paseo not found on PATH"
     code, out = runner(["paseo", "ls", "-a", "-g", "--json"])
+    if code in (124, 127):
+        return None, f"paseo ls: {out.strip()}"
     if code != 0:
         return None, f"paseo ls exited {code}"
     try:
@@ -355,7 +406,11 @@ def load_watches(home: pathlib.Path) -> dict:
 
 
 def load_schedules(home: pathlib.Path) -> dict:
-    """{schedule or heartbeat id: status} from Paseo's schedules directory."""
+    """{schedule or heartbeat id: {status, agent}} from Paseo's schedules directory.
+
+    `agent` is the agent a heartbeat wakes (`target.agentId`), empty for a
+    schedule that starts a new agent.
+    """
     schedules: dict = {}
     for path in sorted((home / "schedules").glob("*.json")):
         try:
@@ -363,7 +418,11 @@ def load_schedules(home: pathlib.Path) -> dict:
         except (OSError, ValueError):
             continue
         if isinstance(data, dict):
-            schedules[_str(data, "id") or path.stem] = _str(data, "status") or "?"
+            target = data.get("target") if isinstance(data.get("target"), dict) else {}
+            schedules[_str(data, "id") or path.stem] = {
+                "status": _str(data, "status") or "?",
+                "agent": _str(target, "agentId"),
+            }
     return schedules
 
 
@@ -421,28 +480,54 @@ def _question_rows(board: Board, today: datetime.date) -> "tuple[list, list]":
     return rows, warnings
 
 
+def _item_status_warnings(board: Board) -> list:
+    """A warning for each question or trigger whose `status` paseo.md does not allow.
+
+    Such an item is in no section, so without this it would vanish silently.
+    """
+    warnings = []
+    for kind, allowed in ITEM_STATUSES.items():
+        for index, item in enumerate(_dicts(board.data.get(kind))):
+            value = _str(item, "status").lower()
+            if value not in allowed:
+                name = _str(item, "label") or _str(item, "id") or f"#{index + 1}"
+                warnings.append(
+                    f"{kind[:-1]} {name} has status {value or '(none)'!r},"
+                    f" not one of {', '.join(allowed)}"
+                )
+    return warnings
+
+
 def wiring_state(
     mr_url: Optional[str], heartbeat: str, world: World, archived: set
 ) -> str:
     """Whether a trigger's wiring is live: `live` or `dead: <why>`.
 
     An MR trigger is live while an unarchived agent watches the MR; a
-    heartbeat trigger while Paseo has that schedule active. `archived` holds
-    the ids of archived agents, whose watches no longer fire.
+    heartbeat trigger while Paseo has that schedule active and the agent it
+    wakes is not archived. `archived` holds the ids of archived agents.
     """
     if mr_url:
         watchers = world.watches.get(mr_url)
         if not watchers:
             return "dead: no Paseo watch on the MR"
-        if all(w in archived for w in watchers):
-            return "dead: every watcher is archived"
-        return "live"
+        return (
+            "dead: every watcher is archived" if set(watchers) <= archived else "live"
+        )
     if heartbeat:
-        state = world.schedules.get(heartbeat)
-        if state is None:
-            return "dead: heartbeat not in Paseo schedules"
-        return "live" if state == "active" else f"dead: heartbeat {state}"
+        return _heartbeat_state(world.schedules.get(heartbeat), archived)
     return "dead: neither mr nor heartbeat set"
+
+
+def _heartbeat_state(schedule: Optional[dict], archived: set) -> str:
+    """Wiring state of one heartbeat, given its load_schedules entry or None."""
+    if schedule is None:
+        return "dead: heartbeat not in Paseo schedules"
+    if schedule["status"] != "active":
+        return f"dead: heartbeat {schedule['status']}"
+    if schedule["agent"] in archived:
+        return "dead: heartbeat wakes an archived agent"
+    return "live"
 
 
 def _trigger_rows(board: Board, world: World) -> "tuple[list, list]":
@@ -463,6 +548,10 @@ def _trigger_rows(board: Board, world: World) -> "tuple[list, list]":
                 "blocks": _str(trigger, "blocks"),
             }
         )
+        if mr_url and heartbeat:
+            warnings.append(
+                f"trigger {name} sets both mr and heartbeat; only mr is checked"
+            )
         mr_state = (world.mrs.get(mr_url) or {}).get("state") if mr_url else None
         if mr_state in ("merged", "closed"):
             warnings.append(
@@ -487,9 +576,10 @@ def _worker_rows(board: Board, world: World) -> "tuple[list, list]":
     """(agents labelled with this board, live first; warnings about them).
 
     Every agent is returned, archived included; rendering decides what to
-    hide. Warns when the board owner is archived, when a stream's agents are
-    all archived and `done` does not list it, and when board.json records a
-    worker Paseo does not know.
+    hide. Warns when the board owner is archived or unknown, when a stream's
+    agents are all archived and `done` does not list it, when board.json
+    records a worker Paseo does not know, and when a recorded worktree is not
+    a git checkout.
     """
     agents = [
         a
@@ -514,8 +604,10 @@ def _worker_rows(board: Board, world: World) -> "tuple[list, list]":
                 "head": head["head"] if head else "",
             }
         )
-        if rows[-1]["archived"] and rows[-1]["id"] == board.owner:
-            warnings.append(f"the board owner {board.owner[:8]} is archived")
+        if worktree in board.worktrees.values() and head is None:
+            warnings.append(
+                f"worker {rows[-1]['id'][:8]}'s worktree {worktree} is not a git checkout"
+            )
 
     live_streams = {r["stream"] for r in rows if not r["archived"]}
     orphaned = sorted(
@@ -526,6 +618,12 @@ def _worker_rows(board: Board, world: World) -> "tuple[list, list]":
     warnings += [f"stream {s} has no live worker and is not in done" for s in orphaned]
 
     if world.agents is not None:
+        # Looked up across every agent: an adopted owner may lack the board label.
+        owner = [a for a in world.agents if _str(a, "id") == board.owner]
+        if board.owner and not owner:
+            warnings.append(f"the board owner {board.owner[:8]} is not a Paseo agent")
+        elif owner and owner[0].get("archivedAt"):
+            warnings.append(f"the board owner {board.owner[:8]} is archived")
         known = {r["id"] for r in rows}
         warnings += [
             f"board.json lists worker {i[:8]}, which is not a Paseo agent on this board"
@@ -552,9 +650,14 @@ def build_status(board: Board, world: World) -> dict:
     if board.error:
         return status
     questions, warnings = _question_rows(board, world.today)
+    warnings += _item_status_warnings(board)
     triggers, trigger_warnings = _trigger_rows(board, world)
     workers, worker_warnings = _worker_rows(board, world)
     mr_urls = [normalise_mr_url(u) or u for u in board.mrs]
+    for url in mr_urls:
+        state = (world.mrs.get(url) or {}).get("state")
+        if state in ("merged", "closed"):
+            warnings.append(f"{mr_ref(url)} is {state} but still in mrs")
     status.update(
         {
             "questions": questions,
@@ -714,10 +817,9 @@ def resolve_boards(args: argparse.Namespace, root: pathlib.Path) -> "tuple[list,
     agent_id = os.environ.get("PASEO_AGENT_ID", "")
     if not agent_id:
         return [], "PASEO_AGENT_ID is not set and no --board was given"
-    for directory in dirs:
-        board = load_board(directory)
-        if board.owner == agent_id:
-            return [board], ""
+    owned = [b for b in (load_board(d) for d in dirs) if b.owner == agent_id]
+    if owned:
+        return owned, ""
     return [], f"no board is owned by PASEO_AGENT_ID {agent_id}"
 
 
@@ -796,7 +898,9 @@ def main(argv: Optional[list] = None) -> int:
                 s["workers"] = [w for w in s["workers"] if not w["archived"]]
         print(
             json.dumps(
-                statuses if args.all else statuses[0], indent=2, ensure_ascii=False
+                statuses if args.all or len(statuses) > 1 else statuses[0],
+                indent=2,
+                ensure_ascii=False,
             )
         )
     else:

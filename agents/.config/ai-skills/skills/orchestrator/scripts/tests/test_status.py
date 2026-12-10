@@ -242,20 +242,59 @@ def test_mr_trigger_wiring_needs_an_unarchived_watcher(board_dir):
     ]
 
 
-def test_heartbeat_trigger_wiring_follows_the_schedule(board_dir):
+def test_heartbeat_trigger_wiring_follows_the_schedule_and_its_agent(board_dir):
     _edit(
         board_dir,
         triggers=[{"id": "nightly", "status": "open", "heartbeat": "87c8b3a7"}],
     )
-    states = [
-        _status(board_dir, schedules=s)["triggers"][0]["wiring"]
-        for s in ({}, {"87c8b3a7": "active"}, {"87c8b3a7": "paused"})
-    ]
-    assert states == [
-        "dead: heartbeat not in Paseo schedules",
-        "live",
-        "dead: heartbeat paused",
-    ]
+    archived = [{"id": "orch-0", "archivedAt": "2026-12-01", "labels": {}}]
+
+    def wiring(status_value, agent="orch-1"):
+        schedules = {"87c8b3a7": {"status": status_value, "agent": agent}}
+        result = _status(board_dir, schedules=schedules, agents=archived)
+        return result["triggers"][0]["wiring"]
+
+    assert (
+        _status(board_dir)["triggers"][0]["wiring"]
+        == "dead: heartbeat not in Paseo schedules"
+    )
+    assert wiring("active") == "live"
+    assert wiring("paused") == "dead: heartbeat paused"
+    assert wiring("active", agent="orch-0") == "dead: heartbeat wakes an archived agent"
+
+
+def test_a_trigger_with_both_mr_and_heartbeat_warns(board_dir):
+    _edit(
+        board_dir,
+        triggers=[
+            {"id": "x", "status": "open", "mr": f"{VER}/20", "heartbeat": "87c8b3a7"}
+        ],
+    )
+    assert (
+        "trigger x sets both mr and heartbeat; only mr is checked"
+        in (_status(board_dir)["warnings"])
+    )
+
+
+def test_an_item_with_an_unknown_status_warns_instead_of_vanishing(board_dir):
+    _edit(
+        board_dir,
+        questions=[{"label": "R4", "ask": "x"}],
+        triggers=[{"id": "t", "status": "pending"}],
+    )
+    warnings = _status(board_dir)["warnings"]
+    assert (
+        "question R4 has status '(none)', not one of open, answered, dismissed"
+        in warnings
+    )
+    assert (
+        "trigger t has status 'pending', not one of open, fired, dismissed" in warnings
+    )
+
+
+def test_a_merged_mr_still_in_mrs_warns(board_dir):
+    result = _status(board_dir, mrs={f"{WIDGETS}/10": _mr(state="merged")})
+    assert "widgets!10 is merged but still in mrs" in result["warnings"]
 
 
 def test_an_unwired_trigger_is_dead(board_dir):
@@ -344,6 +383,25 @@ def test_a_stream_whose_workers_are_all_archived_warns_unless_done(board_dir):
     ]
 
 
+def test_an_unlabelled_archived_or_missing_owner_warns(board_dir):
+    unlabelled = [{"id": "orch-1", "archivedAt": "2026-12-08", "labels": {}}]
+    assert (
+        "the board owner orch-1 is archived"
+        in (_status(board_dir, agents=unlabelled)["warnings"])
+    )
+    assert (
+        "the board owner orch-1 is not a Paseo agent" in _status(board_dir)["warnings"]
+    )
+
+
+def test_a_recorded_worktree_that_is_not_a_checkout_warns(board_dir):
+    _edit(board_dir, workers=[{"id": "aaaa0001", "worktree": "/gone"}])
+    result = _status(board_dir, agents=[_agent("aaaa0001", "dev")])
+    assert (
+        "worker aaaa0001's worktree /gone is not a git checkout" in result["warnings"]
+    )
+
+
 def test_an_archived_board_owner_warns(board_dir):
     agents = [_agent("orch-1", "Orchestrator", role="orchestrator", archived=True)]
     assert (
@@ -425,6 +483,7 @@ class _FakeGitLab:  # pylint: disable=too-few-public-methods
 
 def test_fetch_mr_reads_every_field_and_follows_lowercase_paging(monkeypatch):
     monkeypatch.setenv("GITLAB_TOKEN", "secret")
+    monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
     monkeypatch.delenv("GITLAB_URL", raising=False)
     fake = _FakeGitLab()
     result = status.fetch_mrs([f"{WIDGETS}/10"], fetch_json=fake)[f"{WIDGETS}/10"]
@@ -446,6 +505,35 @@ def test_fetch_mr_reads_every_field_and_follows_lowercase_paging(monkeypatch):
     assert all(h == {"PRIVATE-TOKEN": "secret"} for _, h in fake.requests)
 
 
+@pytest.mark.parametrize(
+    ("gitlab_url", "gitlab_host", "url", "sent"),
+    [
+        (None, "gitlab.example.com", f"{WIDGETS}/10", True),
+        (None, "", f"{WIDGETS}/10", False),
+        (None, "other.example.com", f"{WIDGETS}/10", False),
+        (
+            None,
+            "gitlab.example.com",
+            "http://gitlab.example.com/g/p/-/merge_requests/5",
+            False,
+        ),
+        ("https://gitlab.example.com", "", f"{WIDGETS}/10", True),
+    ],
+)
+def test_the_token_goes_only_to_a_configured_host_over_https(
+    monkeypatch, gitlab_url, gitlab_host, url, sent
+):
+    monkeypatch.setenv("GITLAB_TOKEN", "secret")
+    monkeypatch.setenv("GITLAB_HOST", gitlab_host)
+    if gitlab_url:
+        monkeypatch.setenv("GITLAB_URL", gitlab_url)
+    else:
+        monkeypatch.delenv("GITLAB_URL", raising=False)
+    fake = _FakeGitLab()
+    status.fetch_mrs([url], fetch_json=fake)
+    assert all(("PRIVATE-TOKEN" in h) is sent for _, h in fake.requests)
+
+
 def test_gitlab_url_overrides_the_api_origin(monkeypatch):
     monkeypatch.setenv("GITLAB_URL", "https://api.example.org/")
     fake = _FakeGitLab()
@@ -464,6 +552,10 @@ def test_gitlab_url_overrides_the_api_origin(monkeypatch):
         ),
         (_FakeGitLab(fail=http.client.IncompleteRead(b"")), "IncompleteRead"),
         (_FakeGitLab(mr=["not", "a", "dict"]), "unexpected response"),
+        (
+            _FakeGitLab(mr={"head_pipeline": "running", "title": None}),
+            "unexpected field",
+        ),
     ],
 )
 def test_an_api_failure_is_a_per_mr_error_not_a_crash(board_dir, fake, error):
@@ -488,11 +580,23 @@ def test_load_watches_reads_paseo_watch_store_and_skips_odd_shapes(tmp_path):
     assert not status.load_watches(tmp_path / "absent")
 
 
-def test_load_schedules_skips_non_object_files(tmp_path):
+def test_load_schedules_reads_the_woken_agent_and_skips_non_objects(tmp_path):
     (tmp_path / "schedules").mkdir()
-    (tmp_path / "schedules/a.json").write_text('{"id": "87c8b3a7", "status": "active"}')
+    heartbeat = {
+        "id": "87c8b3a7",
+        "status": "active",
+        "target": {"type": "agent", "agentId": "o"},
+    }
+    (tmp_path / "schedules/a.json").write_text(json.dumps(heartbeat))
     (tmp_path / "schedules/b.json").write_text("[1, 2]")
-    assert status.load_schedules(tmp_path) == {"87c8b3a7": "active"}
+    assert status.load_schedules(tmp_path) == {
+        "87c8b3a7": {"status": "active", "agent": "o"}
+    }
+
+
+def test_a_paseo_timeout_is_reported_as_one():
+    agents, error = status.list_agents(lambda argv: (124, "timed out after 15s"))
+    assert (agents, error) == (None, "paseo ls: timed out after 15s")
 
 
 # --- output and entry point
@@ -517,6 +621,29 @@ def test_no_resolvable_board_lists_boards_and_exits_2(board_dir, monkeypatch, ca
 def test_all_with_no_boards_says_so(tmp_path, capsys):
     assert status.main(["--all", "--root", str(tmp_path)]) == 2
     assert f"no boards under {tmp_path}" in capsys.readouterr().err
+
+
+def test_a_legacy_board_resolves_for_its_owner(tmp_path, monkeypatch):
+    legacy = tmp_path / "old-board"
+    legacy.mkdir()
+    (legacy / "board.md").write_text("owner: orch-9\ngoal: g\n", encoding="utf-8")
+    monkeypatch.setenv("PASEO_AGENT_ID", "orch-9")
+    boards, _ = status.resolve_boards(
+        status.argparse.Namespace(all=False, board=None), tmp_path
+    )
+    assert [(b.slug, b.owner) for b in boards] == [("old-board", "orch-9")]
+    assert "markdown board" in boards[0].error
+
+
+def test_every_board_the_agent_owns_is_shown(board_dir, monkeypatch):
+    second = board_dir.parent / "second-board"
+    second.mkdir()
+    _save(second, {"owner": "orch-1"})
+    monkeypatch.setenv("PASEO_AGENT_ID", "orch-1")
+    boards, _ = status.resolve_boards(
+        status.argparse.Namespace(all=False, board=None), board_dir.parent
+    )
+    assert [b.slug for b in boards] == ["demo-board", "second-board"]
 
 
 def test_board_resolves_from_paseo_agent_id(board_dir, monkeypatch):

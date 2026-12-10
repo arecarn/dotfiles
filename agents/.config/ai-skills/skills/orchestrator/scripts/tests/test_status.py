@@ -651,3 +651,132 @@ def test_board_resolves_from_paseo_agent_id(board_dir, monkeypatch):
     args = status.argparse.Namespace(all=False, board=None)
     boards, _ = status.resolve_boards(args, board_dir.parent)
     assert [b.slug for b in boards] == ["demo-board"]
+
+
+# --- Markdown output
+
+
+def test_markdown_cells_escape_pipes_and_stars_and_flatten_newlines():
+    assert status.md_cell("a | b *c*\nnext\tline") == "a \\| b \\*c\\* next line"
+    assert status.md_cell("") == "-"
+    assert status.md_cell(None) == "-"
+    assert status.md_cell(3) == "3"
+
+
+def test_markdown_has_a_heading_and_every_section_in_order(board_dir):
+    md = status.render_markdown(_status(board_dir))
+    lines = md.splitlines()
+    assert lines[0] == "## demo-board (owner orch-1): Land the demo."
+    headings = [line for line in lines if line.startswith("### ")]
+    assert headings == [
+        "### Waiting on you",
+        "### Merge requests",
+        "### Triggers",
+        "### Workers",
+        "### Drift",
+    ]
+    assert "| Label | Age | Question | Recommendation | Blocks |" in lines
+    assert "| R9 | 0d | Keep the summary? | - | - |" in lines
+    assert "| R11 | 2d | Post the description? | yes | !10 leaving Draft |" in lines
+    assert "| Id | When | Wiring |" in lines
+
+
+def test_markdown_tables_keep_full_text_and_escape_it(board_dir):
+    long_ask = "Pick one | the other *now*\n" + "word " * 40
+    data = _board_data()
+    data["questions"][0]["ask"] = long_ask
+    _save(board_dir, data)
+    md = status.render_markdown(_status(board_dir))
+    row = next(line for line in md.splitlines() if line.startswith("| R11 |"))
+    assert "Pick one \\| the other \\*now\\* " + " ".join(["word"] * 40) in row
+    assert "…" not in md
+    # Every table row keeps its column count: only escaped pipes are inside cells.
+    assert row.replace("\\|", "").count("|") == 6
+
+
+def test_markdown_mr_rows_link_the_mr_and_show_errors(board_dir):
+    url = f"{WIDGETS}/10"
+    mrs = {
+        url: _mr(
+            url=url,
+            title="Draft: Fix *it*",
+            draft=True,
+            labels=["a::b", "formal"],
+            approved_by=["x"],
+            conflicts=True,
+        ),
+        f"{VER}/20": {"url": f"{VER}/20", "error": "HTTP 500 Server Error"},
+    }
+    lines = status.render_markdown(_status(board_dir, mrs=mrs)).splitlines()
+    assert "| MR | Title | Draft | Pipeline | Threads | Approvals | Labels |" in lines
+    assert (
+        f"| [widgets!10]({url}) | Fix \\*it\\* (conflicts) | Draft | success | 0 | 1/1 "
+        "| a::b, formal |"
+    ) in lines
+    assert (
+        f"| [ver!20]({VER}/20) | ERROR: HTTP 500 Server Error | - | - | - | - | - |"
+        in lines
+    )
+
+
+def test_markdown_workers_hide_archived_and_drift_is_a_bullet_list(board_dir):
+    agents = [
+        _agent("aaaa0001-x", "dev: live"),
+        _agent("aaaa0002-x", "dev: gone", archived=True, stream="dev-gone"),
+    ]
+    md = status.render_markdown(_status(board_dir, agents=agents))
+    lines = md.splitlines()
+    assert "| Id | Status | Role | Title | Branch |" in lines
+    assert "| aaaa0001 | idle | worker | dev: live | - |" in lines
+    assert not any(line.startswith("| aaaa0002") for line in lines)
+    assert "1 archived worker(s) hidden (`--archived` to list them)." in lines
+    drift = lines[lines.index("### Drift") + 2 :]
+    assert drift and all(line.startswith("- ") for line in drift)
+    shown = status.render_markdown(
+        _status(board_dir, agents=agents), show_archived=True
+    )
+    assert "| aaaa0002 | archived | worker | dev: gone | - |" in shown.splitlines()
+
+
+def test_markdown_empty_sections_print_none(board_dir):
+    _save(board_dir, {"owner": "orch-1", "goal": "g", "mrs": []})
+    md = status.render_markdown(_status(board_dir))
+    assert md.splitlines()[0] == "## demo-board (owner orch-1): g"
+    _save(board_dir, {"owner": "orch-1", "mrs": []})
+    md = status.render_markdown(_status(board_dir))
+    assert md.splitlines()[0] == "## demo-board (owner orch-1)"
+    sections = md.split("### ")[1:]
+    assert [s.split("\n", 1)[0] for s in sections[:-1]] == [
+        "Waiting on you",
+        "Merge requests",
+        "Triggers",
+        "Workers",
+    ]
+    for section in sections[:-1]:
+        assert section.strip().splitlines()[-1] == "(none)", section
+
+
+@pytest.fixture
+def offline(monkeypatch):
+    """Stub gather_world so main() reaches no GitLab, paseo or git."""
+    monkeypatch.setattr(status, "gather_world", lambda boards: _world())
+
+
+@pytest.mark.usefixtures("offline")
+def test_main_markdown_flag_prints_markdown_and_excludes_json(board_dir, capsys):
+    root = ["--root", str(board_dir.parent), "--board", "demo-board"]
+    assert status.main(root + ["--markdown"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("## demo-board (owner orch-1)")
+    with pytest.raises(SystemExit):
+        status.main(root + ["--markdown", "--json"])
+
+
+@pytest.mark.usefixtures("offline")
+def test_default_text_and_json_output_are_unchanged_by_markdown(board_dir, capsys):
+    root = ["--root", str(board_dir.parent), "--board", "demo-board"]
+    status.main(root)
+    text = capsys.readouterr().out
+    assert text.startswith("== demo-board  owner orch-1") and "|" not in text
+    status.main(root + ["--json"])
+    assert json.loads(capsys.readouterr().out)["board"] == "demo-board"

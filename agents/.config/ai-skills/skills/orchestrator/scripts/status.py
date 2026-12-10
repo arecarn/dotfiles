@@ -17,6 +17,10 @@ Exit status: 0 on success, 2 when no board resolves (the boards are listed).
 # python3, with no package or import path to find sibling modules. For the
 # same reason it is standard-library only and avoids syntax newer than 3.9.
 
+# One file on purpose: the ~/bin launcher runs it with runpy and a bare
+# python3, with no package or import path to find sibling modules.
+# pylint: disable=too-many-lines
+
 from __future__ import annotations
 
 import argparse
@@ -801,6 +805,108 @@ def render_text(status: dict, show_archived: bool = False) -> str:
     return "\n".join(out)
 
 
+def md_cell(value: object) -> str:
+    """`value` as one GitHub-flavoured Markdown table cell.
+
+    Whitespace runs (newlines included) become one space; `|` and `*` are
+    escaped as `\\|` and `\\*`, since backticks do not protect them in a cell.
+    An empty value becomes `-` so the row keeps its shape.
+    """
+    text = " ".join(str(value if value is not None else "").split())
+    return text.replace("|", "\\|").replace("*", "\\*") or "-"
+
+
+def _md_table(header: list, rows: list) -> list:
+    """A Markdown table, or `(none)` when there are no rows. Cells are escaped here."""
+    if not rows:
+        return ["(none)"]
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(md_cell(c) for c in row) + " |" for row in rows]
+    return lines
+
+
+def _md_mr_row(mr: dict) -> list:
+    link = f"[{mr_ref(mr['url'])}]({mr['url']})"
+    if "error" in mr:
+        return [link, f"ERROR: {mr['error']}", "", "", "", "", ""]
+    title = re.sub(r"^Draft:\s*", "", mr["title"])
+    if mr["conflicts"]:
+        title += " (conflicts)"
+    return [
+        link,
+        title,
+        "Draft" if mr["draft"] else "Ready",
+        mr["pipeline"],
+        mr["unresolved_threads"],
+        _approvals(mr),
+        ", ".join(mr["labels"]),
+    ]
+
+
+def render_markdown(status: dict, show_archived: bool = False) -> str:
+    """One board's status as GitHub-flavoured Markdown: a heading, four tables, a list.
+
+    Cells carry the full text (no truncation), escaped by `md_cell`. The link
+    text in the MR column is built here and holds no `|` or `*`. Archived
+    workers are left out unless `show_archived`, as in `render_text`.
+    """
+    goal = " ".join(status["goal"].split())
+    heading = f"## {status['board']} (owner {status['owner'][:8] or '?'})"
+    out = [f"{heading}: {goal}" if goal else heading, ""]
+
+    out += ["### Waiting on you", ""]
+    out += _md_table(
+        ["Label", "Age", "Question", "Recommendation", "Blocks"],
+        [
+            [
+                q["label"],
+                "?" if q["age_days"] is None else f"{q['age_days']}d",
+                q["ask"],
+                q["recommendation"],
+                q["blocks"],
+            ]
+            for q in status["questions"]
+        ],
+    )
+
+    out += ["", "### Merge requests", ""]
+    out += _md_table(
+        ["MR", "Title", "Draft", "Pipeline", "Threads", "Approvals", "Labels"],
+        [_md_mr_row(mr) for mr in status["mrs"]],
+    )
+
+    out += ["", "### Triggers", ""]
+    out += _md_table(
+        ["Id", "When", "Wiring"],
+        [[t["id"], t["when"], t["wiring"]] for t in status["triggers"]],
+    )
+
+    workers = [w for w in status["workers"] if show_archived or not w["archived"]]
+    hidden = len(status["workers"]) - len(workers)
+    out += ["", "### Workers", ""]
+    if status["workers_error"]:
+        out += [f"Unavailable: {status['workers_error']}", ""]
+    out += _md_table(
+        ["Id", "Status", "Role", "Title", "Branch"],
+        [
+            [
+                w["id"][:8],
+                "archived" if w["archived"] else w["status"],
+                w["role"],
+                w["title"],
+                f"{w['branch']}@{w['head']}" if w["head"] else "",
+            ]
+            for w in workers
+        ],
+    )
+    if hidden:
+        out += ["", f"{hidden} archived worker(s) hidden (`--archived` to list them)."]
+
+    out += ["", "### Drift", ""]
+    out += [f"- {' '.join(w.split())}" for w in status["warnings"]] or ["(none)"]
+    return "\n".join(out)
+
+
 # --------------------------------------------------------------------------
 # Entry point
 
@@ -869,8 +975,14 @@ def main(argv: Optional[list] = None) -> int:
     scope.add_argument(
         "--all", action="store_true", help="show every board, grouped by board"
     )
-    parser.add_argument(
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
         "--json", action="store_true", help="print machine-readable JSON"
+    )
+    output.add_argument(
+        "--markdown",
+        action="store_true",
+        help="print Markdown tables (what an orchestrator pastes into chat)",
     )
     parser.add_argument(
         "--archived",
@@ -903,6 +1015,8 @@ def main(argv: Optional[list] = None) -> int:
                 ensure_ascii=False,
             )
         )
+    elif args.markdown:
+        print("\n\n".join(render_markdown(s, args.archived) for s in statuses))
     else:
         print("\n\n".join(render_text(s, args.archived) for s in statuses))
     return 0

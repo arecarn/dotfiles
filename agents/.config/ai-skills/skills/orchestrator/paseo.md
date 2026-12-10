@@ -162,10 +162,12 @@ keep it valid JSON, and record facts in its fields rather than in prose:
 
 ### `/orchestrator status`
 
-Run `orchestrator-status` (`--all` for every board, `--archived` to list
-archived workers, `--json` for machine output) and paste its output verbatim.
-Then add one line naming what needs the user first. The command reads the
-board, GitLab and Paseo; it never writes. It sends `GITLAB_TOKEN` only over
+Run `orchestrator-status --markdown` (add `--all` for every board,
+`--archived` to list archived workers) and paste its output verbatim: the
+Markdown tables render in chat, so do not reformat, trim or summarise them.
+Then add one line naming what needs the user first. Plain `orchestrator-status`
+prints the same status as compact terminal text, and `--json` as machine
+output. The command reads the board, GitLab and Paseo; it never writes. It sends `GITLAB_TOKEN` only over
 https and only to the host in `GITLAB_URL` or `GITLAB_HOST`. An MR on any
 other host is fetched without the token.
 

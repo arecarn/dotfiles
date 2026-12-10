@@ -8,13 +8,15 @@ description: Read when setting up or changing a Makefile, Dockerfile, build cont
 - Every project has a task runner (Make by default) and CI configuration.
 - CI calls only task-runner targets, so each pipeline step reproduces locally.
 - Docker gives a reproducible environment: targets run in the container locally
-  and directly inside CI's own container.
+  and directly inside CI's own container. Any job with `CI` set counts as
+  already in the container.
 
 ## What this pattern gives you
 
 Every local Make invocation enters one build container. Multiple requested goals
 and their dependency graphs share that container. CI, which already runs in the
-build image, executes the same targets directly without nesting Docker.
+build image, executes the same targets directly without nesting Docker: a set
+`CI` variable selects the direct path before any container detection runs.
 
 ```text
 Host: make lint-check test
@@ -40,8 +42,10 @@ export EXPORT_GID := $(shell id -g)
 export GIT_COMMON_DIR := $(shell git rev-parse --path-format=absolute --git-common-dir)
 
 RUN_DOCKER := docker compose run --rm build
-IN_CONTAINER := $(shell test -f /.dockerenv && echo 1 || \
-	grep -qE '(docker|containerd)' /proc/self/cgroup 2>/dev/null && echo 1)
+# Kubernetes CI runners have no /.dockerenv and a cgroup v2 path of `0::/`,
+# so check CI first; the sniffing below only covers local containers.
+IN_CONTAINER := $(if $(CI),1,$(shell test -f /.dockerenv && echo 1 || \
+	grep -qE '(docker|containerd)' /proc/self/cgroup 2>/dev/null && echo 1))
 
 .DEFAULT_GOAL := help
 
@@ -91,6 +95,14 @@ container.
 assignments. Prefer it to scanning `.VARIABLES`: it preserves Make's escaping,
 and appending `IN_CONTAINER=1` ensures the inner invocation takes the direct
 execution path even if the outer invocation overrode that variable.
+
+Container detection is a heuristic. Under cgroup v2, and on Kubernetes CI
+runners, `/proc/self/cgroup` reads `0::/` and `/.dockerenv` is absent, so
+sniffing alone would wrap CI targets in `docker compose run` and fail with
+`make: docker: No such file or directory`. Checking `CI` first avoids that. In
+any other environment detection misses, pass `IN_CONTAINER=1` on the command
+line: a command-line assignment overrides the Makefile's, so targets run
+directly.
 
 ## Linked worktrees
 
@@ -158,6 +170,8 @@ package caches:
 - Command-line Make variables reach the inner invocation.
 - Container-mode aggregate targets execute every dependency directly.
 - Container-mode `shell` opens Bash without invoking Docker.
+- With `CI` set, targets run directly without invoking Docker.
+- `IN_CONTAINER=1` on the command line runs targets directly.
 - `GIT_COMMON_DIR` is absolute so linked-worktree Git commands work.
 
 ## Standard targets

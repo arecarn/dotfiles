@@ -19,6 +19,7 @@ window.
 When you run inside Paseo with its agent tools, read [`paseo.md`](paseo.md)
 before dispatching: it adds workers, the board of open questions and triggers,
 the living handoff, and what to do after compaction.
+`/orchestrator status` runs `orchestrator-status`; see its section there.
 
 ## Settle scope before orchestrating
 

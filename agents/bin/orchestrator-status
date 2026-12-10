@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Launcher for the orchestrator skill's board status command.
+
+Stowed by the `agents` package and lands in ~/bin, so `orchestrator-status` is
+on PATH. Deliberately only a path fix plus a call: the logic lives in
+agents/.config/ai-skills/skills/orchestrator/scripts/status.py, beside the
+skill that documents it, where `inv lint` and the tests cover it (an
+extensionless script matches neither the *.py nor the *.sh glob).
+
+The script is found through this file's resolved path, since ~/bin holds a
+stow symlink whose depth differs from this file's path in the checkout.
+"""
+
+import pathlib
+import runpy
+
+SCRIPT = (
+    pathlib.Path(__file__).resolve().parent.parent
+    / ".config/ai-skills/skills/orchestrator/scripts/status.py"
+)
+
+if __name__ == "__main__":
+    runpy.run_path(str(SCRIPT), run_name="__main__")

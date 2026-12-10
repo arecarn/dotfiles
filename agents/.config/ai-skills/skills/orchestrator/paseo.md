@@ -27,7 +27,7 @@ adds workers, the board, and handoff on top.
 ### Naming
 
 Name every agent on a board so one campaign's agents filter as a set by their
-`orchestrator.board` label. Every board has a `letter:` (see Announce each new
+`orchestrator.board` label. Every board has a `letter` (see Announce each new
 question) and a slug, `<repo or program>-<goal>` in kebab-case
 (`widget-api-mrs`).
 
@@ -65,54 +65,74 @@ by goal so it outlives any one session:
 
 | File | Holds |
 | --- | --- |
-| `board.md` | `owner: <agent id>`, the goal in one line, `letter:` (the board's question letter), `next-q:` (the next question number) and `mrs:` (see below). |
-| `q-<slug>.md` | A **question**: a decision only the user can make. |
-| `t-<slug>.md` | A **trigger**: an outside event (an MR merging, a pipeline finishing) and the work it releases. |
+| `board.json` | The board's state: owner, questions, triggers, workers, MRs (schema below). `orchestrator-status` reads it. |
 | `standing-orders.md` | Answers that apply again, one line each. |
-| `handoff.md` | The living handoff (see below). |
+| `handoff.md` | The living handoff (see below). Prose for the next session; nothing parses it. |
 
-An item file:
+`board.json` is one JSON object. Write it whole (read, change, write back),
+keep it valid JSON, and record facts in its fields rather than in prose:
 
-```markdown
----
-kind: question            # question | trigger
-status: open              # open | answered | fired | dismissed
-orchestrator: <agent id>
-blocks: <the work this parks>
-created: YYYY-MM-DD
----
-<question, with numbered options>
-
-➡️ <your recommended answer>
-
-## Answer
+```json
+{
+  "owner": "<agent id>",
+  "goal": "<the goal in one line>",
+  "letter": "R",
+  "next_q": 3,
+  "mrs": ["https://gitlab.example.com/group/widgets/-/merge_requests/42"],
+  "done": ["dev-mr-41"],
+  "questions": [
+    {
+      "label": "R2",
+      "status": "open",
+      "ask": "<the question, one line>",
+      "options": ["<option 1>", "<option 2>"],
+      "recommendation": "<your recommended answer>",
+      "blocks": "<the work this parks>",
+      "created": "YYYY-MM-DD",
+      "answer": null
+    }
+  ],
+  "triggers": [
+    {
+      "id": "widgets-42-merge",
+      "status": "open",
+      "when": "<the condition>",
+      "mr": "<MR URL, for a subscribe_change_request trigger>",
+      "heartbeat": "<heartbeat id, for any other trigger>",
+      "then": "<what you do when it fires>",
+      "blocks": "<the work this parks>"
+    }
+  ],
+  "workers": [
+    {"id": "<agent id>", "worktree": "~/repo/.claude/worktrees/<branch-slug>"}
+  ]
+}
 ```
 
-A trigger replaces the question body with `when: <condition>`,
-`wired: <subscription or heartbeat id>`, and `then: <what you do when it fires>`.
-
-`mrs:` in `board.md` lists every open MR the campaign owns, one full URL per
-`  - ` entry. Add an MR when the campaign opens it, drop it when it merges or
-closes, and keep the list current; `orchestrator-status` reads it.
-`done:` in `board.md` lists what is finished, one `  - ` entry each: an
-`orchestrator.stream` label (`dev-mr-314`), an MR ref (`!77`) or an MR URL,
-with an optional ` # note`. `orchestrator-status` then stops flagging its
-archived workers and its stale "Draft" lines as drift.
+- `status` is `open`, `answered` or `dismissed` for a question, and `open`,
+  `fired` or `dismissed` for a trigger. Keep closed items as history.
+- A trigger sets exactly one of `mr` and `heartbeat`.
+- `mrs` lists every open MR the campaign owns, as full URLs. Add an MR when
+  the campaign opens it; drop it when it merges or closes.
+- `workers` records each worker's worktree when you dispatch it, so the
+  status can show its branch; a tab worker's Paseo cwd is yours, not its own.
+- `done` lists `orchestrator.stream` labels that are finished, so their
+  archived workers are not reported as orphaned.
 
 ### Rules
 
-- **Single writer.** Only the owner in `board.md` writes to its board. Workers
+- **Single writer.** Only the `owner` in `board.json` writes to its board. Workers
   never touch it.
 - **Workers ask by ending their turn** with a ❓ question and ➡️
   recommendation. Answer it yourself from what is settled (the opening
   grilling, earlier answers, `standing-orders.md`, a sub-agent lookup). Post it
   to the board only when the decision is genuinely the user's.
-- **Park, don't stop.** An open item parks only the work in its `blocks:`. Keep
+- **Park, don't stop.** An open item parks only the work in its `blocks`. Keep
   working every other branch; go idle only when every remaining branch is
   parked.
 - **Wire every trigger** at the moment you post it: `subscribe_change_request`
-  for a merge request, `create_heartbeat` for anything else. A trigger with no
-  `wired:` value is a stall waiting to happen.
+  for a merge request, `create_heartbeat` for anything else. A trigger with neither
+  `mr` nor `heartbeat` is a stall waiting to happen.
 - **Watch every MR the campaign opens.** Whoever opens a merge request
   subscribes to it at once with `subscribe_change_request` (the
   `watch-review` skill's Paseo path); put that instruction in every worker's
@@ -126,7 +146,7 @@ archived workers and its stale "Draft" lines as drift.
   format, labelled with the board's letter and a number: `R1`, `R2`. Take the
   letter from the goal (R for "release notes"), or the next letter no other board
   under `~/.local/share/orchestrator-board/` uses. Numbers count up for the
-  board's life and never restart for a new topic (`next-q:` in `board.md`
+  board's life and never restart for a new topic (`next_q` in `board.json`
   survives compaction); a question asked again keeps its label. End every
   reply that has open questions with one line, `Open: R1, R2`. Accept any
   answer that names the question: `R2 yes`, `2 yes`, or "agree with all".
@@ -135,7 +155,7 @@ archived workers and its stale "Draft" lines as drift.
   user can answer by picking one rather than typing. Triggers stay silent
   until they fire.
 - **Record answers.** When the user answers (in your chat, or relayed by
-  another orchestrator), write it under `## Answer`, set `status: answered`,
+  another orchestrator), set the question's `answer` and `status: "answered"`,
   and resume the parked work. If the answer will apply again, add it to
   `standing-orders.md`, and suggest moving it into the user's skills or
   instructions when it looks permanent.
@@ -146,6 +166,10 @@ Run `orchestrator-status` (`--all` for every board, `--archived` to list
 archived workers, `--json` for machine output) and paste its output verbatim.
 Then add one line naming what needs the user first. The command reads the
 board, GitLab and Paseo; it never writes.
+
+A board from before `board.json` (a `board.md` with `q-*.md` and `t-*.md`
+files) shows as one drift line. Its owner migrates it on next start: write
+`board.json` from those files, then delete them.
 
 ### "What's open?"
 
@@ -175,7 +199,8 @@ Your context is summarized when it grows long, and a summary drops detail. On
 start, every time you find your context compacted or summarized, and after
 you were archived and restored:
 
-1. Re-read `board.md`, `handoff.md`, `standing-orders.md`, and every open item.
+1. Re-read `board.json`, `handoff.md` and `standing-orders.md`, or run
+   `orchestrator-status` for the board with Paseo's live state beside it.
 2. Reconcile against Paseo: each worker in `handoff.md` against its live status,
    each trigger against its subscription or heartbeat.
    Check each live worker's `paseo.parent-agent-id` label names you, and set it
@@ -203,7 +228,7 @@ those links. When the user asks you to hand off:
 1. Bring `handoff.md` fully up to date.
 2. Start the successor with `create_agent`, named per Naming, prompting it to
    use this skill and read `handoff.md`.
-3. The successor rewrites `owner:` in `board.md` to its own id, then sends each
+3. The successor rewrites `owner` in `board.json` to its own id, then sends each
    live worker a short "your orchestrator is now `<id>`" prompt with
    `notifyOnFinish: true` so their reports route to it, relabels each worker
    with `update_agent` (`paseo.parent-agent-id` to its own id, Naming labels

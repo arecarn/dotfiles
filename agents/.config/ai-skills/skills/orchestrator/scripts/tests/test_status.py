@@ -1,8 +1,8 @@
-"""Tests for orchestrator-status: board parsing, MR fetching, and drift checks.
+"""Tests for orchestrator-status: board.json reading, MR fetching, and drift checks.
 
 Every test builds its board in a temporary directory and passes outside facts
-(GitLab responses, Paseo agents, watches) in directly, so nothing here reaches
-a network, a real board, or a real `paseo`.
+(GitLab responses, Paseo agents, watches, git heads) in directly, so nothing
+here reaches a network, a real board, a real `paseo` or a real git checkout.
 """
 
 # Test names document each case, and the script ships beside its skill rather
@@ -12,6 +12,8 @@ a network, a real board, or a real `paseo`.
 from __future__ import annotations
 
 import datetime
+import email.message
+import http.client
 import json
 import sys
 import urllib.error
@@ -28,74 +30,68 @@ VER = "https://gitlab.example.com/group/ver/-/merge_requests"
 TODAY = datetime.date(2026, 12, 9)
 
 
-def _write(path: Path, text: str) -> None:
-    path.write_text(text.strip() + "\n", encoding="utf-8")
+def _board_data() -> dict:
+    return {
+        "owner": "orch-1",
+        "goal": "Land the demo.",
+        "letter": "R",
+        "next_q": 12,
+        "mrs": [f"{WIDGETS}/10", f"{VER}/20/diffs"],
+        "done": [],
+        "questions": [
+            {
+                "label": "R11",
+                "status": "open",
+                "ask": "Post the description?",
+                "recommendation": "yes",
+                "blocks": "!10 leaving Draft",
+                "created": "2026-12-07",
+            },
+            {
+                "label": "R9",
+                "status": "open",
+                "ask": "Keep the summary?",
+                "created": "2026-12-09",
+            },
+            {"label": "R3", "status": "answered", "ask": "Old.", "answer": "no"},
+        ],
+        "triggers": [
+            {
+                "id": "ver-20-merge",
+                "status": "open",
+                "when": "ver !20 merges",
+                "mr": f"{VER}/20",
+                "then": "close it",
+                "blocks": "closing the ticket",
+            },
+            {
+                "id": "old",
+                "status": "fired",
+                "when": "long ago",
+                "heartbeat": "0a0b0c0d",
+            },
+        ],
+        "workers": [],
+    }
+
+
+def _save(board_dir: Path, data: dict) -> None:
+    (board_dir / "board.json").write_text(json.dumps(data), encoding="utf-8")
 
 
 @pytest.fixture
 def board_dir(tmp_path: Path) -> Path:
     board = tmp_path / "demo-board"
     board.mkdir()
-    _write(
-        board / "board.md",
-        f"""
-owner: orch-1
-goal: Land the demo.
-letter: R
-next-q: 12
-mrs:
-  - {WIDGETS}/10
-  - {VER}/20/diffs
-""",
-    )
-    _write(
-        board / "q-labelled.md",
-        """
----
-kind: question
-status: open
-label: R11
-blocks: !10 leaving Draft
-created: 2026-12-07
----
-R11: Post the description?
-
-➡️ yes
-
-## Answer
-""",
-    )
-    _write(
-        board / "q-unlabelled.md",
-        """
----
-kind: question
-status: open
-blocks: nothing
-created: 2026-12-09
----
-R9: Keep the summary?
-
-➡️ no
-""",
-    )
-    _write(board / "q-done.md", "---\nkind: question\nstatus: answered\n---\nOld.\n")
-    _write(
-        board / "t-20-merge.md",
-        f"""
----
-kind: trigger
-status: open
-blocks: closing the ticket
----
-when: ver !20 merges
-wired: subscribe_change_request {VER}/20
-then: close it
-""",
-    )
-    _write(board / "t-old.md", "---\nkind: trigger\nstatus: fired\n---\nwhen: long ago\n")
-    _write(board / "handoff.md", "!10 is Draft. Worker work-1-aaaa owns !20 (Draft).\n")
+    _save(board, _board_data())
     return board
+
+
+def _edit(board_dir: Path, **changes) -> status.Board:
+    data = json.loads((board_dir / "board.json").read_text(encoding="utf-8"))
+    data.update(changes)
+    _save(board_dir, data)
+    return status.load_board(board_dir)
 
 
 def _mr(state: str = "opened", draft: bool = False, **extra) -> dict:
@@ -117,40 +113,91 @@ def _mr(state: str = "opened", draft: bool = False, **extra) -> dict:
     }
 
 
-def _world(mrs: dict, agents=None, watches=None, worktrees=None) -> status.World:
+def _world(
+    mrs=None, agents=None, watches=None, schedules=None, heads=None
+) -> status.World:
     return status.World(
-        mrs=mrs,
+        mrs=mrs or {},
         agents=agents if agents is not None else [],
         agents_error="",
-        watches=watches if watches is not None else {},
-        schedules={},
-        worktrees=worktrees if worktrees is not None else {},
+        watches=watches or {},
+        schedules=schedules or {},
+        heads=heads or {},
         today=TODAY,
     )
 
 
-def test_board_md_reads_scalars_and_the_mrs_list(board_dir):
+def _status(board_dir: Path, **world) -> dict:
+    return status.build_status(status.load_board(board_dir), _world(**world))
+
+
+# Keyword flags keep each test's agent readable at the call site.
+# pylint: disable-next=too-many-arguments
+def _agent(agent_id, title, *, stream="", archived=False, cwd="/shared", role="worker"):
+    labels = {"orchestrator.board": "demo-board", "orchestrator.role": role}
+    if stream:
+        labels["orchestrator.stream"] = stream
+    return {
+        "id": agent_id,
+        "name": title,
+        "status": "idle",
+        "cwd": cwd,
+        "archivedAt": "2026-12-09" if archived else None,
+        "labels": labels,
+    }
+
+
+# --- board.json
+
+
+def test_board_json_reads_owner_and_mrs(board_dir):
     board = status.load_board(board_dir)
-    assert board.owner == "orch-1"
-    assert board.mrs == [f"{WIDGETS}/10", f"{VER}/20/diffs"]
+    assert (board.owner, board.mrs, board.error) == (
+        "orch-1",
+        [f"{WIDGETS}/10", f"{VER}/20/diffs"],
+        "",
+    )
 
 
-def test_a_board_without_mrs_reports_none_and_warns(board_dir):
-    _write(board_dir / "board.md", "owner: orch-1\ngoal: g\n")
-    board = status.load_board(board_dir)
-    assert board.mrs is None
-    result = status.build_status(board, _world({}))
-    assert "board.md has no mrs: list" in result["warnings"]
-    assert result["mrs"] == []
+def test_wrong_typed_fields_read_as_empty(board_dir):
+    board = _edit(
+        board_dir, mrs="not a list", questions={"x": 1}, done=[3, "", "dev-a"]
+    )
+    assert (board.mrs, board.items("questions"), board.done) == ([], [], {"dev-a"})
 
 
-def test_open_questions_carry_label_ask_recommendation_age_and_blocks(board_dir):
-    result = status.build_status(status.load_board(board_dir), _world({}))
+@pytest.mark.parametrize(
+    ("setup", "message"),
+    [
+        (
+            lambda d: (d / "board.json").write_text("{nope", encoding="utf-8"),
+            "unreadable",
+        ),
+        (
+            lambda d: (d / "board.json").write_text("[]", encoding="utf-8"),
+            "not a JSON object",
+        ),
+        (
+            lambda d: ((d / "board.json").unlink(), (d / "board.md").touch()),
+            "markdown board",
+        ),
+    ],
+)
+def test_a_bad_board_is_one_drift_line_not_a_crash(board_dir, setup, message):
+    setup(board_dir)
+    result = _status(board_dir)
+    assert len(result["warnings"]) == 1 and message in result["warnings"][0]
+    assert "Drift (1)" in status.render_text(result)
+
+
+# --- questions
+
+
+def test_open_questions_are_sorted_naturally_with_every_field(board_dir):
+    result = _status(board_dir)
     assert [q["label"] for q in result["questions"]] == ["R9", "R11"]
-    labelled = result["questions"][1]
-    assert labelled == {
+    assert result["questions"][1] == {
         "label": "R11",
-        "file": "q-labelled.md",
         "ask": "Post the description?",
         "recommendation": "yes",
         "age_days": 2,
@@ -158,212 +205,199 @@ def test_open_questions_carry_label_ask_recommendation_age_and_blocks(board_dir)
     }
 
 
-def test_a_question_without_label_front_matter_is_derived_and_warned(board_dir):
-    result = status.build_status(status.load_board(board_dir), _world({}))
-    assert any("q-unlabelled has no label:" in w for w in result["warnings"])
-    assert not any("q-labelled has no label" in w for w in result["warnings"])
+def test_an_unlabelled_question_is_shown_and_warned(board_dir):
+    _edit(board_dir, questions=[{"status": "open", "ask": "Which?"}])
+    result = _status(board_dir)
+    assert result["questions"][0]["label"] == "#1"
+    assert "open question #1 has no label" in result["warnings"]
 
 
-def test_label_falls_back_to_the_file_slug():
-    item = status.Item(Path("q-some-thing.md"), {}, "Plain question?\n")
-    assert status.question_label(item) == ("some-thing", False)
+def test_status_matching_ignores_case(board_dir):
+    _edit(board_dir, questions=[{"label": "R1", "status": "Open", "ask": "x"}])
+    assert [q["label"] for q in _status(board_dir)["questions"]] == ["R1"]
 
 
-def test_only_open_triggers_are_listed_with_their_mr(board_dir):
-    board = status.load_board(board_dir)
-    result = status.build_status(board, _world({}))
-    assert [t["file"] for t in result["triggers"]] == ["t-20-merge.md"]
-    assert result["triggers"][0]["mr"] == f"{VER}/20"
+# --- triggers
 
 
-def test_trigger_wiring_is_live_only_with_an_unarchived_watcher(board_dir):
-    board = status.load_board(board_dir)
-    dead = status.build_status(board, _world({}))
-    assert dead["triggers"][0]["wiring"] == "dead: no Paseo watch on the MR"
+def test_only_open_triggers_are_listed(board_dir):
+    result = _status(board_dir)
+    assert [(t["id"], t["mr"]) for t in result["triggers"]] == [
+        ("ver-20-merge", f"{VER}/20")
+    ]
 
+
+def test_mr_trigger_wiring_needs_an_unarchived_watcher(board_dir):
     watched = {f"{VER}/20": ["orch-1"]}
-    live = status.build_status(board, _world({}, watches=watched))
-    assert live["triggers"][0]["wiring"] == "live"
-
     archived = [{"id": "orch-1", "archivedAt": "2026-12-01", "labels": {}}]
-    stale = status.build_status(board, _world({}, agents=archived, watches=watched))
-    assert stale["triggers"][0]["wiring"] == "dead: every watcher is archived"
+    states = [
+        _status(board_dir)["triggers"][0]["wiring"],
+        _status(board_dir, watches=watched)["triggers"][0]["wiring"],
+        _status(board_dir, watches=watched, agents=archived)["triggers"][0]["wiring"],
+    ]
+    assert states == [
+        "dead: no Paseo watch on the MR",
+        "live",
+        "dead: every watcher is archived",
+    ]
 
 
-def test_an_unwired_trigger_is_dead():
-    item = status.Item(Path("t-x.md"), {}, "when: something\n")
-    fields = status.trigger_fields(item)
-    assert status.wiring_state(fields, None, _world({}), set()) == "dead: no wired: value"
+def test_heartbeat_trigger_wiring_follows_the_schedule(board_dir):
+    _edit(
+        board_dir,
+        triggers=[{"id": "nightly", "status": "open", "heartbeat": "87c8b3a7"}],
+    )
+    states = [
+        _status(board_dir, schedules=s)["triggers"][0]["wiring"]
+        for s in ({}, {"87c8b3a7": "active"}, {"87c8b3a7": "paused"})
+    ]
+    assert states == [
+        "dead: heartbeat not in Paseo schedules",
+        "live",
+        "dead: heartbeat paused",
+    ]
 
 
-def test_an_open_trigger_on_a_merged_mr_is_drift(board_dir):
-    mrs = {f"{VER}/20": _mr(state="merged")}
-    result = status.build_status(status.load_board(board_dir), _world(mrs))
-    assert "trigger t-20-merge is open but ver!20 is merged" in result["warnings"]
+def test_an_unwired_trigger_is_dead(board_dir):
+    _edit(board_dir, triggers=[{"id": "x", "status": "open", "when": "something"}])
+    assert (
+        _status(board_dir)["triggers"][0]["wiring"]
+        == "dead: neither mr nor heartbeat set"
+    )
 
 
-def test_an_mr_called_draft_that_is_ready_is_drift(board_dir):
-    mrs = {f"{WIDGETS}/10": _mr(draft=False), f"{VER}/20": _mr(draft=True)}
-    result = status.build_status(status.load_board(board_dir), _world(mrs))
-    drift = [w for w in result["warnings"] if "called Draft" in w]
-    assert drift == ["widgets!10 is called Draft in q-labelled, handoff.md but is not Draft"]
+def test_an_open_trigger_on_a_merged_mr_is_drift_even_when_done(board_dir):
+    _edit(board_dir, done=["dev-mr-20"])
+    result = _status(board_dir, mrs={f"{VER}/20": _mr(state="merged")})
+    assert "trigger ver-20-merge is open but ver!20 is merged" in result["warnings"]
 
 
-def _agent(agent_id, title, *, stream="", archived=False, created="2026-12-09"):
-    labels = {"orchestrator.board": "demo-board", "orchestrator.role": "worker"}
-    if stream:
-        labels["orchestrator.stream"] = stream
-    return {
-        "id": agent_id,
-        "name": title,
-        "status": "idle",
-        "cwd": "/shared",
-        "createdAt": created,
-        "archivedAt": "2026-12-09" if archived else None,
-        "labels": labels,
-    }
-
-
-def _warnings_about_streams(result):
-    return [w for w in result["warnings"] if "no live owner" in w]
+# --- workers
 
 
 def test_workers_are_filtered_by_board_label_and_sorted_live_first(board_dir):
     agents = [
         _agent("aaaa0001", "dev: old", archived=True),
         _agent("aaaa0002", "dev: new"),
-        {"id": "other", "name": "elsewhere", "labels": {"orchestrator.board": "another"}},
+        {
+            "id": "other",
+            "name": "elsewhere",
+            "labels": {"orchestrator.board": "another"},
+        },
     ]
-    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
-    assert [w["id"] for w in result["workers"]] == ["aaaa0002", "aaaa0001"]
-
-
-def test_an_archived_worker_superseded_in_its_stream_is_not_drift(board_dir):
-    agents = [
-        _agent(
-            "aaaa0001", "R dev: !20 old", stream="dev-mr-20", archived=True, created="2026-12-01"
-        ),
-        _agent("aaaa0002", "dev: !20 new", stream="dev-mr-20", created="2026-12-09"),
-    ]
-    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
-    assert not _warnings_about_streams(result)
-
-
-def test_an_archived_latest_agent_of_its_stream_is_drift(board_dir):
-    agents = [
-        _agent("aaaa0001", "dev: !30 old", stream="dev-mr-30", created="2026-12-01"),
-        _agent(
-            "aaaa0002", "dev: !30 new", stream="dev-mr-30", archived=True, created="2026-12-09"
-        ),
-    ]
-    agents[0]["archivedAt"] = "2026-12-02"
-    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
-    assert _warnings_about_streams(result) == [
-        "stream dev-mr-30 has no live owner: worker aaaa0002 'dev: !30 new' is archived"
+    assert [w["id"] for w in _status(board_dir, agents=agents)["workers"]] == [
+        "aaaa0002",
+        "aaaa0001",
     ]
 
 
-def test_a_live_worker_sharing_a_title_ref_owns_the_stream(board_dir):
-    """A migration relabels successors (dev-widgets-cache -> dev-mr-512)."""
-    agents = [
-        _agent("aaaa0001", "R dev: !512 cache draft", stream="dev-widgets-cache", archived=True),
-        _agent("aaaa0002", "dev: !512 cache", stream="dev-mr-512"),
-        _agent("aaaa0003", "R dev: no ref here", archived=True),
-    ]
-    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
-    assert _warnings_about_streams(result) == [
-        "a stream has no live owner: worker aaaa0003 'R dev: no ref here' is archived"
-    ]
-
-
-def _worktree(path, branch, head="abc123def"):
-    return {"path": path, "branch": branch, "head": head, "remote": ""}
-
-
-def test_a_tab_sharing_the_orchestrator_cwd_gets_no_branch(board_dir):
-    worktrees = {"/shared": _worktree("/shared", "orchestrator-branch")}
-    agents = [_agent("aaaa0001", "dev: a"), _agent("aaaa0002", "dev: b")]
-    result = status.build_status(
-        status.load_board(board_dir), _world({}, agents=agents, worktrees=worktrees)
-    )
-    assert [(w["branch"], w["worktree"]) for w in result["workers"]] == [("", ""), ("", "")]
-    assert "-  -" in status.render_text(result)
-
-
-def test_the_handoff_names_a_worker_worktree_by_its_own_segment(board_dir):
-    _write(
-        board_dir / "handoff.md",
-        "tabs: aaaa0001 dev (.claude/worktrees/one, ok), aaaa0002 dev (.claude/worktrees/two)",
-    )
-    worktrees = {
-        "/repo/.claude/worktrees/one": _worktree("/repo/.claude/worktrees/one", "b-one"),
-        "/repo/.claude/worktrees/two": _worktree("/repo/.claude/worktrees/two", "b-two"),
-    }
-    agents = [_agent("aaaa0001", "dev: a"), _agent("aaaa0002", "dev: b")]
-    result = status.build_status(
-        status.load_board(board_dir), _world({}, agents=agents, worktrees=worktrees)
-    )
-    found = {w["id"]: (w["branch"], w["worktree_source"]) for w in result["workers"]}
-    assert found == {"aaaa0001": ("b-one", "handoff"), "aaaa0002": ("b-two", "handoff")}
-
-
-def test_a_stream_label_finds_the_mr_source_branch_worktree(board_dir):
-    worktrees = {
-        "/repo/wt-x": _worktree("/repo/wt-x", "feature/x"),
-        "/repo/wt-y": _worktree("/repo/wt-y", "feature/y"),
-    }
-    mrs = {f"{WIDGETS}/10": _mr(source_branch="feature/y", project="group/widgets")}
-    agents = [_agent("aaaa0001", "dev: !10", stream="dev-mr-10")]
-    result = status.build_status(
-        status.load_board(board_dir), _world(mrs, agents=agents, worktrees=worktrees)
-    )
+def test_a_recorded_worktree_shows_its_branch_and_head(board_dir):
+    _edit(board_dir, workers=[{"id": "aaaa0001", "worktree": "/repo/wt-x"}])
+    heads = {"/repo/wt-x": {"branch": "feature/x", "head": "abc123def"}}
+    result = _status(board_dir, agents=[_agent("aaaa0001", "dev: x")], heads=heads)
     worker = result["workers"][0]
-    assert (worker["worktree"], worker["worktree_source"]) == ("/repo/wt-y", "stream")
+    assert (worker["worktree"], worker["branch"], worker["head"]) == (
+        "/repo/wt-x",
+        "feature/x",
+        "abc123def",
+    )
+
+
+def test_a_tab_without_a_record_gets_no_worktree_but_the_owner_keeps_its_cwd(board_dir):
+    agents = [
+        _agent("orch-1", "Orchestrator: demo", role="orchestrator"),
+        _agent("aaaa0002", "dev"),
+    ]
+    found = {
+        w["id"]: w["worktree"] for w in _status(board_dir, agents=agents)["workers"]
+    }
+    assert found == {"orch-1": "/shared", "aaaa0002": ""}
+
+
+def test_a_detached_head_is_labelled(board_dir):
+    _edit(board_dir, workers=[{"id": "aaaa0001", "worktree": "/wt"}])
+    heads = {"/wt": {"branch": "", "head": "abc123def"}}
+    result = _status(board_dir, agents=[_agent("aaaa0001", "dev")], heads=heads)
+    assert "(detached)@abc123def" in status.render_text(result)
+
+
+def _stream_warnings(result):
+    return [w for w in result["warnings"] if w.startswith("stream ")]
+
+
+def test_a_stream_with_a_live_worker_is_not_orphaned(board_dir):
+    agents = [
+        _agent("aaaa0001", "dev: old", stream="dev-mr-20", archived=True),
+        _agent("aaaa0002", "dev: new", stream="dev-mr-20"),
+    ]
+    assert not _stream_warnings(_status(board_dir, agents=agents))
+
+
+def test_a_stream_whose_workers_are_all_archived_warns_unless_done(board_dir):
+    agents = [
+        _agent("aaaa0001", "dev", stream="dev-mr-30", archived=True),
+        _agent("aaaa0002", "dev", stream="dev-mr-99", archived=True),
+    ]
+    _edit(board_dir, done=["dev-mr-30"])
+    assert _stream_warnings(_status(board_dir, agents=agents)) == [
+        "stream dev-mr-99 has no live worker and is not in done"
+    ]
+
+
+def test_an_archived_board_owner_warns(board_dir):
+    agents = [_agent("orch-1", "Orchestrator", role="orchestrator", archived=True)]
+    assert (
+        "the board owner orch-1 is archived"
+        in _status(board_dir, agents=agents)["warnings"]
+    )
+
+
+def test_a_recorded_worker_paseo_does_not_know_warns(board_dir):
+    _edit(board_dir, workers=[{"id": "deadbeef-gone", "worktree": "/wt"}])
+    assert (
+        "board.json lists worker deadbeef, which is not a Paseo agent on this board"
+        in (_status(board_dir)["warnings"])
+    )
 
 
 def test_archived_workers_are_hidden_unless_asked_for(board_dir):
-    agents = [_agent("aaaa0001", "dev: old", archived=True), _agent("aaaa0002", "dev: new")]
-    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
-    hidden = status.hide_archived(result)
-    assert [w["id"] for w in hidden["workers"]] == ["aaaa0002"]
-    assert "Workers (1, 1 archived hidden (--archived))" in status.render_text(hidden)
-
-
-def test_parse_worktree_list_reads_porcelain_output():
-    porcelain = (
-        "worktree /repo\nHEAD 0123456789abcdef\nbranch refs/heads/main\n\n"
-        "worktree /repo/wt\nHEAD fedcba9876543210\ndetached\n"
-    )
-    assert status.parse_worktree_list(porcelain) == [
-        {"path": "/repo", "head": "012345678", "branch": "main"},
-        {"path": "/repo/wt", "head": "fedcba987", "branch": ""},
-    ]
-
-
-def test_an_archived_board_owner_is_its_own_warning(board_dir):
     agents = [
-        {
-            "id": "orch-1",
-            "archivedAt": "2026-12-08",
-            "labels": {"orchestrator.board": "demo-board", "orchestrator.role": "orchestrator"},
-        }
+        _agent("aaaa0001", "dev: old", archived=True),
+        _agent("aaaa0002", "dev: new"),
     ]
-    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
-    assert "the board owner orch-1 is archived" in result["warnings"]
-    assert not _warnings_about_streams(result)
+    result = _status(board_dir, agents=agents)
+    assert "Workers (1, 1 archived hidden (--archived))" in status.render_text(result)
+    assert "Workers (2)" in status.render_text(result, show_archived=True)
+
+
+def test_git_head_reads_branch_and_head():
+    replies = {"rev-parse": (0, "abc123def\n"), "symbolic-ref": (0, "main\n")}
+    assert status.git_head("/x", lambda argv: replies[argv[3]]) == {
+        "branch": "main",
+        "head": "abc123def",
+    }
+    assert status.git_head("/x", lambda argv: (128, "")) is None
+
+
+# --- GitLab
 
 
 class _FakeGitLab:  # pylint: disable=too-few-public-methods
-    """Serves canned API responses by URL suffix; records every request."""
+    """Serves canned API responses by URL suffix; records every request.
 
-    def __init__(self, fail: bool = False):
+    Discussion pages return a real HTTPMessage with a lowercase `x-next-page`
+    header, as some proxies send it.
+    """
+
+    def __init__(self, fail: object = None, mr: object = None):
         self.fail = fail
+        self.mr = mr
         self.requests: list = []
 
     def __call__(self, url: str, headers: dict):
         self.requests.append((url, headers))
         if self.fail:
-            raise urllib.error.HTTPError(url, 500, "Server Error", {}, None)  # type: ignore[arg-type]
+            raise self.fail
         if url.endswith("/approvals"):
             return {
                 "approvals_required": 2,
@@ -372,8 +406,13 @@ class _FakeGitLab:  # pylint: disable=too-few-public-methods
             }, {}
         if "/discussions" in url:
             page = url.rsplit("page=", 1)[1]
-            notes = [{"resolvable": True, "resolved": page == "2"}]
-            return [{"notes": notes}], {"X-Next-Page": "2" if page == "1" else ""}
+            response_headers = email.message.Message()
+            response_headers["x-next-page"] = "2" if page == "1" else ""
+            return [
+                {"notes": [{"resolvable": True, "resolved": page == "2"}]}
+            ], response_headers
+        if self.mr is not None:
+            return self.mr, {}
         return {
             "title": "Draft: Fix",
             "draft": True,
@@ -384,17 +423,22 @@ class _FakeGitLab:  # pylint: disable=too-few-public-methods
         }, {}
 
 
-def test_fetch_mr_reads_every_field_and_follows_discussion_pages(monkeypatch):
+def test_fetch_mr_reads_every_field_and_follows_lowercase_paging(monkeypatch):
     monkeypatch.setenv("GITLAB_TOKEN", "secret")
     monkeypatch.delenv("GITLAB_URL", raising=False)
     fake = _FakeGitLab()
     result = status.fetch_mrs([f"{WIDGETS}/10"], fetch_json=fake)[f"{WIDGETS}/10"]
     assert result["draft"] and result["conflicts"]
-    assert (result["pipeline"], result["unresolved_threads"], result["approved_by"]) == (
+    assert (
+        result["pipeline"],
+        result["unresolved_threads"],
+        result["approved_by"],
+    ) == (
         "failed",
         1,
         ["a"],
     )
+    assert len([u for u, _ in fake.requests if "/discussions" in u]) == 2
     assert (
         fake.requests[0][0]
         == "https://gitlab.example.com/api/v4/projects/group%2Fwidgets/merge_requests/10"
@@ -409,27 +453,59 @@ def test_gitlab_url_overrides_the_api_origin(monkeypatch):
     assert fake.requests[0][0].startswith("https://api.example.org/api/v4/")
 
 
-def test_an_api_failure_is_a_per_mr_error_not_a_crash(board_dir):
-    result = status.fetch_mr(f"{WIDGETS}/10", "", None, _FakeGitLab(fail=True))
-    assert result["error"] == "HTTP 500 Server Error"
-    world = _world({f"{WIDGETS}/10": result})
-    text = status.render_text(status.build_status(status.load_board(board_dir), world))
+@pytest.mark.parametrize(
+    ("fake", "error"),
+    [
+        (
+            _FakeGitLab(
+                fail=urllib.error.HTTPError("u", 500, "Server Error", {}, None)
+            ),  # type: ignore[arg-type]
+            "HTTP 500 Server Error",
+        ),
+        (_FakeGitLab(fail=http.client.IncompleteRead(b"")), "IncompleteRead"),
+        (_FakeGitLab(mr=["not", "a", "dict"]), "unexpected response"),
+    ],
+)
+def test_an_api_failure_is_a_per_mr_error_not_a_crash(board_dir, fake, error):
+    result = status.fetch_mr(f"{WIDGETS}/10", "", None, fake)
+    assert error in result["error"]
+    text = status.render_text(_status(board_dir, mrs={f"{WIDGETS}/10": result}))
     assert "ERROR" in text and f"{WIDGETS}/10" in text
 
 
-def test_text_output_has_every_section_in_order(board_dir):
-    text = status.render_text(status.build_status(status.load_board(board_dir), _world({})))
-    headings = [
-        line.split(" (")[0] for line in text.splitlines() if not line.startswith((" ", "=="))
+# --- Paseo stores
+
+
+def test_load_watches_reads_paseo_watch_store_and_skips_odd_shapes(tmp_path):
+    entries = [
+        {"url": f"{VER}/20/diffs", "watchers": [{"agentId": "orch-1"}, "bare-string"]},
+        "not a dict",
     ]
-    assert headings == ["Waiting on you", "MRs", "Triggers", "Workers", "Drift"]
-
-
-def test_load_watches_reads_paseo_watch_store(tmp_path):
-    entries = [{"url": f"{VER}/20/diffs", "watchers": [{"agentId": "orch-1"}]}]
-    (tmp_path / "change-request-watches.json").write_text(json.dumps(entries), encoding="utf-8")
+    (tmp_path / "change-request-watches.json").write_text(
+        json.dumps(entries), encoding="utf-8"
+    )
     assert status.load_watches(tmp_path) == {f"{VER}/20": ["orch-1"]}
     assert not status.load_watches(tmp_path / "absent")
+
+
+def test_load_schedules_skips_non_object_files(tmp_path):
+    (tmp_path / "schedules").mkdir()
+    (tmp_path / "schedules/a.json").write_text('{"id": "87c8b3a7", "status": "active"}')
+    (tmp_path / "schedules/b.json").write_text("[1, 2]")
+    assert status.load_schedules(tmp_path) == {"87c8b3a7": "active"}
+
+
+# --- output and entry point
+
+
+def test_text_output_has_every_section_in_order(board_dir):
+    text = status.render_text(_status(board_dir))
+    headings = [
+        line.split(" (")[0]
+        for line in text.splitlines()
+        if not line.startswith((" ", "=="))
+    ]
+    assert headings == ["Waiting on you", "MRs", "Triggers", "Workers", "Drift"]
 
 
 def test_no_resolvable_board_lists_boards_and_exits_2(board_dir, monkeypatch, capsys):
@@ -438,56 +514,13 @@ def test_no_resolvable_board_lists_boards_and_exits_2(board_dir, monkeypatch, ca
     assert "demo-board" in capsys.readouterr().err
 
 
+def test_all_with_no_boards_says_so(tmp_path, capsys):
+    assert status.main(["--all", "--root", str(tmp_path)]) == 2
+    assert f"no boards under {tmp_path}" in capsys.readouterr().err
+
+
 def test_board_resolves_from_paseo_agent_id(board_dir, monkeypatch):
     monkeypatch.setenv("PASEO_AGENT_ID", "orch-1")
     args = status.argparse.Namespace(all=False, board=None)
     boards, _ = status.resolve_boards(args, board_dir.parent)
     assert [b.slug for b in boards] == ["demo-board"]
-
-
-def _with_done(board_dir: Path, *entries: str) -> None:
-    text = (board_dir / "board.md").read_text(encoding="utf-8")
-    items = "".join(f"  - {e}\n" for e in entries)
-    (board_dir / "board.md").write_text(text + "done:\n" + items, encoding="utf-8")
-
-
-def test_done_entries_parse_with_notes_dropped(board_dir):
-    _with_done(board_dir, "dev-mr-314  # merged 12-04", "!77", f"{VER}/20/diffs")
-    board = status.load_board(board_dir)
-    assert board.done == ["dev-mr-314", "!77", f"{VER}/20/diffs"]
-    done = status.Done.from_entries(board.done)
-    assert done.streams == {"dev-mr-314"}
-    assert done.refs == {"!77", "!20"}
-
-
-def test_a_board_without_done_has_an_empty_list(board_dir):
-    assert not status.load_board(board_dir).done
-
-
-def test_done_silences_an_orphaned_stream_by_label_or_ref(board_dir):
-    agents = [
-        _agent("aaaa0001", "R dev: knowledge update", stream="dev-knowledge", archived=True),
-        _agent("aaaa0002", "R dev: !314 retry fix", stream="dev-mr-314", archived=True),
-        _agent("aaaa0003", "R release: !77 manifests", stream="release-ids", archived=True),
-        _agent("aaaa0004", "R dev: !99 still open", stream="dev-mr-99", archived=True),
-    ]
-    _with_done(board_dir, "dev-knowledge", "!314", "!77")
-    result = status.build_status(status.load_board(board_dir), _world({}, agents=agents))
-    assert _warnings_about_streams(result) == [
-        "stream dev-mr-99 has no live owner: worker aaaa0004 'R dev: !99 still open' is archived"
-    ]
-
-
-def test_done_silences_the_called_draft_check_for_that_mr(board_dir):
-    mrs = {f"{WIDGETS}/10": _mr(draft=False), f"{VER}/20": _mr(draft=True)}
-    _with_done(board_dir, f"{WIDGETS}/10")
-    result = status.build_status(status.load_board(board_dir), _world(mrs))
-    assert not [w for w in result["warnings"] if "called Draft" in w]
-
-
-def test_done_does_not_silence_an_open_trigger_on_a_merged_mr(board_dir):
-    """Closing the trigger is still work, so that warning stays."""
-    _with_done(board_dir, "!20")
-    mrs = {f"{VER}/20": _mr(state="merged")}
-    result = status.build_status(status.load_board(board_dir), _world(mrs))
-    assert "trigger t-20-merge is open but ver!20 is merged" in result["warnings"]

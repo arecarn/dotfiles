@@ -1,4 +1,4 @@
-"""Routine upkeep of the agent tooling: pull the dotfiles, upgrade the CLIs.
+"""Routine upkeep of this machine: pull the dotfiles, upgrade the CLIs, check health.
 
 Everything with logic worth testing lives here; `tasks.maintain` only supplies
 the runners and prints. Nothing here prompts for sudo: the CLI upgrades read
@@ -13,8 +13,10 @@ import pathlib
 import shutil
 import subprocess
 
+from manage import system_checks
+
 # Run order. `--only`/`--skip` select from these and never reorder them.
-GROUPS = ["pull", "cli", "plugins", "stow", "local", "deps"]
+GROUPS = ["pull", "cli", "plugins", "stow", "system", "local", "deps"]
 
 # Groups that run only when named in `--only`, so the unattended weekly run
 # never does them by default.
@@ -46,8 +48,10 @@ class PullResult:
 class Outcome:
     """What one group did.
 
-    status is "ok", "partial" (ran, but something was skipped), "skipped"
-    (never ran) or "FAILED". `blocks` marks a result later groups depend on
+    status is "ok", "partial" (ran, but something was skipped), "attention"
+    (ran, and found something the user must act on), "skipped" (never ran) or
+    "FAILED". Only "FAILED" makes the run exit non-zero. `blocks` marks a
+    result later groups depend on
     (a `pull` that left dotfiles stale), so `run_groups` can skip them.
     """
 
@@ -127,7 +131,10 @@ def select_groups(only="", skip=""):
 
 
 def cli_commands(group_vars, home, windows=False):
-    """Commands that upgrade Claude Code and pi without sudo.
+    """Commands that upgrade the user-level CLIs without sudo.
+
+    In order: the npm globals (Claude Code, Paseo), pi, the Rust toolchain,
+    uv itself (Linux only) and every uv tool.
 
     `group_vars` is the parsed ansible/group_vars/all.yml, so Claude Code's
     package and the npm prefix have one home. On Linux the prefix and PNPM_HOME
@@ -137,6 +144,11 @@ def cli_commands(group_vars, home, windows=False):
 
     pi is updated by its own updater, not from the pnpm package list: it is the
     documented path, and it knows what the installed pi is.
+
+    `uv tool upgrade --all` covers tools installed by hand as well as
+    ansible's `python_packages`, so a tool whose environment broke shows up
+    here. `uv self update` is left out on Windows, where the running
+    `uv run` holds uv.exe open and the replace fails.
     """
     home = pathlib.Path(home)
     env = {}
@@ -155,6 +167,12 @@ def cli_commands(group_vars, home, windows=False):
         commands.append(
             Command(["pi", "update", "--self"], {"PNPM_HOME": pnpm_home}, pnpm_home)
         )
+
+    cargo_bin = str(home / ".cargo" / "bin")
+    commands.append(Command(["rustup", "update"], prepend_path=cargo_bin))
+    if not windows:
+        commands.append(Command(["uv", "self", "update"]))
+    commands.append(Command(["uv", "tool", "upgrade", "--all"]))
     return commands
 
 
@@ -185,6 +203,23 @@ def upgrade_clis(commands, environ, run=subprocess.run, which=shutil.which, emit
     if missing:
         return Outcome("partial", "not installed, skipped: " + ", ".join(missing))
     return Outcome("ok")
+
+
+def system_group(windows=False, checker=system_checks.run_checks):
+    """Run the report-only health checks; "attention" when any found something.
+
+    Skipped on Windows: every check reads a Linux tool. A check that raises is
+    a bug in the check, so it fails the group rather than being read as clean.
+    """
+    if windows:
+        return Outcome("skipped", "Linux only")
+    findings, broken = checker()
+    if broken:
+        raise RuntimeError("check broke: " + "; ".join(broken))
+    if findings:
+        names = ", ".join(f.check for f in findings)
+        return Outcome("attention", f"{len(findings)} need you: {names}")
+    return Outcome("ok", "nothing needs you")
 
 
 def check_dependencies(root, run=subprocess.run, which=shutil.which, emit=print):

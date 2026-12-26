@@ -15,7 +15,7 @@ import types
 
 import pytest
 
-from manage import maintain
+from manage import maintain, system_checks
 
 
 def _git(cwd, *args):
@@ -110,7 +110,7 @@ def test_pull_reports_missing_for_a_path_that_is_not_a_repo(tmp_path):
 
 
 def test_every_group_runs_in_order_by_default_except_opt_in_ones():
-    assert maintain.select_groups() == ["pull", "cli", "plugins", "stow", "local"]
+    assert maintain.select_groups() == ["pull", "cli", "plugins", "stow", "system", "local"]
 
 
 def test_an_opt_in_group_runs_only_when_named():
@@ -123,7 +123,7 @@ def test_only_keeps_the_named_groups_in_run_order():
 
 
 def test_skip_removes_the_named_groups():
-    assert maintain.select_groups(skip="cli, local") == ["pull", "plugins", "stow"]
+    assert maintain.select_groups(skip="cli, local") == ["pull", "plugins", "stow", "system"]
 
 
 def test_an_unknown_group_name_is_an_error():
@@ -306,7 +306,7 @@ def test_a_different_prefix_in_group_vars_is_followed():
 
 
 def test_pi_is_upgraded_with_its_own_updater_and_a_pnpm_home_on_path():
-    pi = maintain.cli_commands(_GROUP_VARS, _HOME)[-1]
+    pi = next(c for c in maintain.cli_commands(_GROUP_VARS, _HOME) if c.argv[0] == "pi")
 
     assert pi.argv == ["pi", "update", "--self"]
     assert pi.env["PNPM_HOME"] == _PNPM_HOME
@@ -316,14 +316,32 @@ def test_pi_is_upgraded_with_its_own_updater_and_a_pnpm_home_on_path():
 def test_on_windows_the_users_own_npm_and_pnpm_setup_is_left_alone():
     commands = maintain.cli_commands(_GROUP_VARS, _HOME, windows=True)
 
-    assert [c.argv[0] for c in commands] == ["npm", "pi"]
-    assert all(not c.env and not c.prepend_path for c in commands)
+    assert [c.argv[0] for c in commands] == ["npm", "pi", "rustup", "uv"]
+    assert all(not c.env for c in commands)
+    assert all(not c.prepend_path for c in commands if c.argv[0] in ("npm", "pi"))
+
+
+def test_rust_and_uv_tools_are_upgraded_after_the_agent_clis():
+    argvs = [c.argv for c in maintain.cli_commands(_GROUP_VARS, _HOME)]
+
+    assert argvs[-3:] == [
+        ["rustup", "update"],
+        ["uv", "self", "update"],
+        ["uv", "tool", "upgrade", "--all"],
+    ]
+
+
+def test_uv_does_not_update_itself_on_windows():
+    argvs = [c.argv for c in maintain.cli_commands(_GROUP_VARS, _HOME, windows=True)]
+
+    assert ["uv", "self", "update"] not in argvs
+    assert ["uv", "tool", "upgrade", "--all"] in argvs
 
 
 _Done = types.SimpleNamespace  # stands in for subprocess.CompletedProcess
 
 
-def _upgrade(commands, *, installed=("npm", "pi"), exit_codes=None):
+def _upgrade(commands, *, installed=("npm", "pi", "rustup", "uv"), exit_codes=None):
     calls = []
     codes = exit_codes or {}
 
@@ -378,7 +396,7 @@ def test_a_failing_upgrade_raises_after_trying_the_rest():
             emit=lambda _: None,
         )
 
-    assert calls == ["/bin/npm", "/bin/pi"]
+    assert calls == ["/bin/npm", "/bin/pi", "/bin/rustup", "/bin/uv", "/bin/uv"]
 
 
 # --- dependency check --------------------------------------------------------
@@ -459,3 +477,27 @@ def test_a_linked_worktree_is_detected_and_the_main_checkout_is_not(remote, tmp_
 
     assert maintain.is_linked_worktree(linked)
     assert not maintain.is_linked_worktree(clone)
+
+
+# --- system group ------------------------------------------------------------
+
+
+def test_the_system_group_is_skipped_on_windows():
+    def never():
+        raise AssertionError("checks ran on Windows")
+
+    assert maintain.system_group(windows=True, checker=never).status == "skipped"
+
+
+def test_findings_put_the_system_group_in_attention_without_failing():
+    findings = [system_checks.Finding("apt", "3 upgradable"), system_checks.Finding("snap", "x")]
+
+    outcome = maintain.system_group(checker=lambda: (findings, []))
+
+    assert outcome == maintain.Outcome("attention", "2 need you: apt, snap")
+    assert not maintain.any_failed({"system": outcome})
+
+
+def test_a_broken_check_fails_the_system_group():
+    with pytest.raises(RuntimeError, match="check_apt"):
+        maintain.system_group(checker=lambda: ([], ["check_apt: boom"]))

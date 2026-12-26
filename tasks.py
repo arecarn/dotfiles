@@ -474,13 +474,13 @@ def _maintain_deps():
     },
 )
 def maintain_agents(ctx, only="", skip=""):
-    """Pull the dotfiles, upgrade Claude Code and pi, update plugins, and stow"""
+    """Pull the dotfiles, upgrade the CLIs and plugins, stow, and check system health"""
     try:
         groups = maintain.select_groups(only, skip)
     except ValueError as err:
         raise Exit(str(err), code=2) from err
 
-    tools = ("claude", "pi")
+    tools = ("claude", "pi", "paseo", "uv", "rustc")
     before = {tool: maintain.version(tool) for tool in tools}
     results = maintain.run_groups(
         groups,
@@ -489,6 +489,7 @@ def maintain_agents(ctx, only="", skip=""):
             "cli": _maintain_cli,
             "plugins": lambda: _maintain_plugins(ctx),
             "stow": _maintain_stow,
+            "system": lambda: maintain.system_group(windows=IS_WINDOWS),
             "local": _maintain_local,
             "deps": _maintain_deps,
         },

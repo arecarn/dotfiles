@@ -130,11 +130,22 @@ def select_groups(only="", skip=""):
     return [g for g in GROUPS if g in keep and g not in dropped]
 
 
-def cli_commands(group_vars, home, windows=False):
+def uv_is_standalone(home, environ=None):
+    """True when uv came from Astral's installer, the only install `uv self update` updates.
+
+    The installer leaves `uv-receipt.json` in uv's config directory; a uv from
+    dnf, apt, pip or cargo has none, and `uv self update` refuses it.
+    """
+    environ = os.environ if environ is None else environ
+    config = environ.get("XDG_CONFIG_HOME") or str(pathlib.Path(home) / ".config")
+    return (pathlib.Path(config) / "uv" / "uv-receipt.json").exists()
+
+
+def cli_commands(group_vars, home, windows=False, uv_standalone=None):
     """Commands that upgrade the user-level CLIs without sudo.
 
     In order: the npm globals (Claude Code, Paseo), pi, the Rust toolchain,
-    uv itself (Linux only) and every uv tool.
+    uv itself (Linux, standalone installs only) and every uv tool.
 
     `group_vars` is the parsed ansible/group_vars/all.yml, so Claude Code's
     package and the npm prefix have one home. On Linux the prefix and PNPM_HOME
@@ -148,7 +159,8 @@ def cli_commands(group_vars, home, windows=False):
     `uv tool upgrade --all` covers tools installed by hand as well as
     ansible's `python_packages`, so a tool whose environment broke shows up
     here. `uv self update` is left out on Windows, where the running
-    `uv run` holds uv.exe open and the replace fails.
+    `uv run` holds uv.exe open and the replace fails, and wherever a package
+    manager owns uv (`uv_standalone` false; None means look for the receipt).
     """
     home = pathlib.Path(home)
     env = {}
@@ -170,7 +182,9 @@ def cli_commands(group_vars, home, windows=False):
 
     cargo_bin = str(home / ".cargo" / "bin")
     commands.append(Command(["rustup", "update"], prepend_path=cargo_bin))
-    if not windows:
+    if uv_standalone is None:
+        uv_standalone = uv_is_standalone(home)
+    if not windows and uv_standalone:
         commands.append(Command(["uv", "self", "update"]))
     commands.append(Command(["uv", "tool", "upgrade", "--all"]))
     return commands
@@ -208,17 +222,26 @@ def upgrade_clis(commands, environ, run=subprocess.run, which=shutil.which, emit
 def system_group(windows=False, checker=system_checks.run_checks):
     """Run the report-only health checks; "attention" when any found something.
 
-    Skipped on Windows: every check reads a Linux tool. A check that raises is
-    a bug in the check, so it fails the group rather than being read as clean.
+    Skipped on Windows: every check reads a Linux tool. A check that could not
+    look on this machine makes the group "partial" when nothing else needs the
+    user, so silence is never read as clean. A check that raises is a bug in
+    the check, so it fails the group.
     """
     if windows:
         return Outcome("skipped", "Linux only")
-    findings, broken = checker()
-    if broken:
-        raise RuntimeError("check broke: " + "; ".join(broken))
-    if findings:
-        names = ", ".join(f.check for f in findings)
-        return Outcome("attention", f"{len(findings)} need you: {names}")
+    report = checker()
+    if report.broken:
+        raise RuntimeError("check broke: " + "; ".join(report.broken))
+    parts = []
+    if report.findings:
+        names = ", ".join(f.check for f in report.findings)
+        parts.append(f"{len(report.findings)} need you: {names}")
+    if report.unchecked:
+        parts.append("not checked: " + ", ".join(report.unchecked))
+    if report.findings:
+        return Outcome("attention", "; ".join(parts))
+    if report.unchecked:
+        return Outcome("partial", "; ".join(parts))
     return Outcome("ok", "nothing needs you")
 
 

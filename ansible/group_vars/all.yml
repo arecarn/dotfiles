@@ -6,6 +6,7 @@ common_system_packages:
   - curl
   - eza
   - fd-find
+  - fwupd  # read by the `system` group of `inv maintain` (firmware updates)
   - fzf
   - gawk
   - gh
@@ -40,6 +41,9 @@ os_family_system_packages:
     - python3-pip
     - openssh-askpass
     - unrar
+    # `dnf needs-restarting`, which the `system` group of `inv maintain` reads
+    # for a pending reboot (Debian's equivalent is a flag file, no package).
+    - dnf-plugins-core
 
 # Desktop-only packages, skipped on a headless host. On Linux the skip is the
 # `desktop-only` tag on the play that installs these; the list itself is

@@ -322,13 +322,29 @@ def test_on_windows_the_users_own_npm_and_pnpm_setup_is_left_alone():
 
 
 def test_rust_and_uv_tools_are_upgraded_after_the_agent_clis():
-    argvs = [c.argv for c in maintain.cli_commands(_GROUP_VARS, _HOME)]
+    argvs = [c.argv for c in maintain.cli_commands(_GROUP_VARS, _HOME, uv_standalone=True)]
 
     assert argvs[-3:] == [
         ["rustup", "update"],
         ["uv", "self", "update"],
         ["uv", "tool", "upgrade", "--all"],
     ]
+
+
+def test_a_package_manager_uv_is_not_self_updated():
+    argvs = [c.argv for c in maintain.cli_commands(_GROUP_VARS, _HOME, uv_standalone=False)]
+
+    assert ["uv", "self", "update"] not in argvs
+    assert ["uv", "tool", "upgrade", "--all"] in argvs
+
+
+def test_a_standalone_uv_is_found_by_its_installer_receipt(tmp_path):
+    assert not maintain.uv_is_standalone(tmp_path, environ={})
+    (tmp_path / ".config" / "uv").mkdir(parents=True)
+    (tmp_path / ".config" / "uv" / "uv-receipt.json").write_text("{}")
+
+    assert maintain.uv_is_standalone(tmp_path, environ={})
+    assert not maintain.uv_is_standalone(tmp_path, environ={"XDG_CONFIG_HOME": "/nowhere"})
 
 
 def test_uv_does_not_update_itself_on_windows():
@@ -380,7 +396,7 @@ def test_a_tool_that_is_not_installed_is_skipped_with_a_note():
 
 
 def test_a_failing_upgrade_raises_after_trying_the_rest():
-    commands = maintain.cli_commands(_GROUP_VARS, _HOME)
+    commands = maintain.cli_commands(_GROUP_VARS, _HOME, uv_standalone=True)
     calls = []
 
     def fake_run(argv, env, check):  # pylint: disable=unused-argument
@@ -489,15 +505,31 @@ def test_the_system_group_is_skipped_on_windows():
     assert maintain.system_group(windows=True, checker=never).status == "skipped"
 
 
+def _report(findings=(), unchecked=(), broken=()):
+    return system_checks.Report(list(findings), list(unchecked), list(broken))
+
+
 def test_findings_put_the_system_group_in_attention_without_failing():
-    findings = [system_checks.Finding("apt", "3 upgradable"), system_checks.Finding("snap", "x")]
+    findings = [system_checks.Finding("packages", "3"), system_checks.Finding("snap", "x")]
 
-    outcome = maintain.system_group(checker=lambda: (findings, []))
+    outcome = maintain.system_group(checker=lambda: _report(findings, ["firmware"]))
 
-    assert outcome == maintain.Outcome("attention", "2 need you: apt, snap")
+    assert outcome == maintain.Outcome(
+        "attention", "2 need you: packages, snap; not checked: firmware"
+    )
     assert not maintain.any_failed({"system": outcome})
 
 
+def test_a_check_that_could_not_look_is_partial_not_ok():
+    outcome = maintain.system_group(checker=lambda: _report(unchecked=["reboot (x)"]))
+
+    assert outcome == maintain.Outcome("partial", "not checked: reboot (x)")
+
+
+def test_nothing_found_and_everything_checked_is_ok():
+    assert maintain.system_group(checker=_report).status == "ok"
+
+
 def test_a_broken_check_fails_the_system_group():
-    with pytest.raises(RuntimeError, match="check_apt"):
-        maintain.system_group(checker=lambda: ([], ["check_apt: boom"]))
+    with pytest.raises(RuntimeError, match="packages"):
+        maintain.system_group(checker=lambda: _report(broken=["packages: boom"]))

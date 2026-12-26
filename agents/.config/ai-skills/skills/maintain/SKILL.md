@@ -26,7 +26,7 @@ group shows `FAILED` rather than being quietly skipped.
 |---|---|
 | `pull` | `git pull --ff-only` in `~/dotfiles` and `~/dotfiles_local`. Never stashes. A dirty tree is pulled when git allows it and skipped, with git's reason, when an incoming change overlaps a local edit or history diverged. Shows `partial` with the reason when a repo was skipped. |
 | `cli` | Upgrades the npm globals in `npm_global_packages` (Claude Code, Paseo), pi (`pi update --self`), the Rust toolchain (`rustup update`), uv (`uv self update`, Linux and only when uv came from Astral's installer) and every uv tool (`uv tool upgrade --all`, hand-installed ones included). User-level commands only, taking packages and the npm prefix from `ansible/group_vars/all.yml`, so it never prompts for sudo. A tool that is not installed is skipped with a note; one that fails is tried after the rest and fails the group. |
-| `plugins` | Claude plugin updates, pi package updates, `pi update --models`. |
+| `plugins` | Claude plugin updates, pi package updates, `pi update --models`. Paseo plugins are **report-only**: `paseo plugin update --all --check` lists the ones with an update as `attention`, with `paseo plugin update --all` as the fix, because each update is new unsandboxed code running inside the daemon. A daemon it cannot reach makes the group `partial`. |
 | `stow` | Stows every package and the shared skills. Skipped when `~/dotfiles` was not pulled. |
 | `system` | Linux only (skipped on Windows), the same checks on Debian/Ubuntu and RHEL/Fedora. **Report-only**: pending package updates (apt or dnf), snap refreshes, firmware updates (fwupd), a pending reboot (Debian's flag file, or `dnf needs-restarting -r`), failed systemd units, disks past 85%, more than 5 GB of reclaimable Docker or Podman space, and uncommitted or unpushed work in `~/dotfiles` and `~/dotfiles_local`. Each finding prints the command that fixes it, and shows `attention`, which never fails the run. A check that could not look (its tool missing) is listed as `not checked` and makes the group `partial`, never `ok`; `inv provision` installs what they need. A check that breaks shows `FAILED`. |
 | `local` | Runs `~/dotfiles_local/scripts/maintain-local.py` if present: private checks that live outside this repo. |
@@ -51,7 +51,7 @@ Nothing here runs sudo, restarts a service or deletes data. Those stay as `syste
    entries (for pi, the extensions under `pi/.pi/agent/extensions/`, grepping
    for the API a change names), not by paraphrasing the changelog. An
    unattended run reports this too and changes nothing.
-4. **Read out what `system` and `local` printed**, each finding with its fix
+4. **Read out what `plugins`, `system` and `local` printed**, each finding with its fix
    command. Leave the decision to the user: do not run sudo, prune Docker or
    edit config on the strength of a check unasked.
 5. **Offer to commit** uncommitted changes in `~/dotfiles_local`; push only if asked.

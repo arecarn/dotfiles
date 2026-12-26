@@ -13,7 +13,7 @@ import sys
 from invoke import Exit, task
 from ruamel.yaml import YAML
 
-from manage import agents, lockfile, maintain, repo
+from manage import agents, lockfile, maintain, paseo, repo
 from manage import provision as provision_data
 from manage.repo import EXCLUDE_DIRS, IS_WINDOWS
 from manage.stow import StowPlan, tolerating_windows_symlink_failure
@@ -309,6 +309,15 @@ def pi_install_plugins(ctx):
     _run_cmd(ctx, "pi update --extensions")
 
 
+@task
+def paseo_install_plugins(ctx):
+    """Install the manifest's Paseo plugins the local daemon lacks"""
+    # pylint: disable=unused-argument
+    if IS_CI:
+        return
+    print(paseo.install_plugins(agents.plugins.load().paseo_plugins()))
+
+
 @task(
     claude_setup,
     stow_skills,
@@ -317,6 +326,7 @@ def pi_install_plugins(ctx):
     opencode_install_plugins,
     pi_setup,
     pi_install_plugins,
+    paseo_install_plugins,
 )
 def setup_ai(ctx):
     """Set up AI coding agent settings, MCP servers, skills, and plugins"""
@@ -436,6 +446,8 @@ def _maintain_plugins(ctx):
         "pi update --models",
     ):
         _checked(ctx, cmd)
+    # Report-only: see manage/paseo.py for why updates are not applied here.
+    return paseo.check_updates()
 
 
 def _maintain_stow():

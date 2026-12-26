@@ -23,6 +23,13 @@
 # add a work-specific pi package.
 #   pi_package: git:github.com/user/repo | npm:pkg | npm:pkg@1.2.3
 #
+# Paseo plugins. A `paseo_plugin:` key holds the install source -- a registry
+# owner/slug, `git:owner/repo` or `npm:pkg` -- and the entry name is the plugin
+# ID. `inv paseo-install-plugins` installs each one the local daemon does not
+# have configured yet (one it has, even disabled, is left alone); `inv maintain`
+# only reports pending updates, since each is new unsandboxed code to review.
+#   paseo_plugin: owner/slug | git:owner/repo | npm:pkg
+
 # MCP servers. `inv install-mcp` writes each entry below into every harness's own
 # MCP config file — ~/.claude.json for Claude Code, ~/.agents/mcp.json for pi — so
 # a server is declared here once and no harness drifts from another. Entries
@@ -75,6 +82,14 @@ pi-session-ask:
 # Session-scoped goals with guarded automatic continuation; review before bumping.
 pi-goal:
   pi_package: npm:@narumitw/pi-goal@0.54.8
+
+# Tracks every workspace's PRs, questions and follow-ups in one sidebar.
+follow-up:
+  paseo_plugin: tomgrin10/follow-up
+
+# One board of every agent across devices.
+better-paseo:
+  paseo_plugin: roundreddot/better-paseo
 
 ticktick:
   mcp:

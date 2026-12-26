@@ -255,3 +255,11 @@ def test_the_real_manifest_is_read_only_once(monkeypatch, tmp_path):
         assert len(calls) == 1
     finally:
         plugins.load.cache_clear()
+
+
+def test_paseo_plugins_are_keyed_by_entry_name_in_manifest_order(tmp_path):
+    manifest = _manifest(
+        tmp_path,
+        "b:\n  paseo_plugin: owner/b\nother:\n  pi_package: npm:x\na:\n  paseo_plugin: git:o/a\n",
+    )
+    assert list(manifest.paseo_plugins().items()) == [("b", "owner/b"), ("a", "git:o/a")]

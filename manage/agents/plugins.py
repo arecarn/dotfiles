@@ -152,6 +152,14 @@ class Manifest:
             if "pi_package" in entry
         ]
 
+    def paseo_plugins(self):
+        """Paseo plugin sources keyed by plugin ID (the entry name), in manifest order."""
+        return {
+            name: entry["paseo_plugin"]
+            for name, entry in self.entries.items()
+            if "paseo_plugin" in entry
+        }
+
 
 @functools.lru_cache(maxsize=None)
 def load():

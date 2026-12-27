@@ -136,3 +136,7 @@ npm_prefix_subpath: ".local"
 npm_global_packages:
   - "@anthropic-ai/claude-code"
   - "@getpaseo/cli"
+
+# Address the Paseo daemon listens on (ansible/tasks/paseo.yml). Loopback unless
+# a machine overrides it in its dotfiles_local host vars, loaded by site.yml.
+paseo_listen: "127.0.0.1:6767"

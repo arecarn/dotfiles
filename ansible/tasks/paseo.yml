@@ -9,12 +9,15 @@
   become: false
   check_mode: false
 
-- name: Set Paseo loopback listener
+# paseo_listen defaults to loopback in group_vars/all.yml; a machine meant to be
+# reached over the LAN overrides it in dotfiles_local (see site.yml). Listening
+# beyond loopback needs a daemon password, which stays in ~/.paseo/config.json.
+- name: Set Paseo listener
   ansible.builtin.command:
-    cmd: "{{ user_home }}/.local/bin/paseo daemon config set daemon.listen 127.0.0.1:6767 --string"
+    cmd: "{{ user_home }}/.local/bin/paseo daemon config set daemon.listen {{ paseo_listen | quote }} --string"
   # An unset key comes back as {"set": false} with no "value" at all (fresh
   # install, as on CI), so default it rather than dereferencing it.
-  when: (paseo_listener.stdout | from_json).value | default('') != '127.0.0.1:6767'
+  when: (paseo_listener.stdout | from_json).value | default('') != paseo_listen
   register: paseo_listener_change
   become: false
 

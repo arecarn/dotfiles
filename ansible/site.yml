@@ -15,7 +15,19 @@
       become: false
       tags:
         - always
-
+    # Per-machine overrides of group_vars (e.g. paseo_listen), kept in the
+    # private dotfiles_local repo because they name a machine. Absent is normal.
+    # include_vars outranks group_vars, so a key set there wins.
+    - name: Load this machine's dotfiles_local host vars
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      with_first_found:
+        - files:
+            - "{{ user_home }}/dotfiles_local/ansible/host_vars/{{ ansible_facts['hostname'] }}.yml"
+          skip: true
+      become: false
+      tags:
+        - always
 
   tasks:
     # Before anything else that needs become -- see the file for why.
